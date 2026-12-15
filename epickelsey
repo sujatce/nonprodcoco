@@ -1,0 +1,618 @@
+epic Kelsey
+
+This chat was short, so not much of your resume shows up in it. Here's what did, so you only claim what you actually did.
+
+What happened in this chat
+Row count. You asked how many records are in ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT, and the answer was 595,277.
+Column lookup that failed. I tried to read the table's column names from INFORMATION_SCHEMA.COLUMNS. It failed because no warehouse was active in the session.
+Fixing the warehouse error. I listed the warehouses you have access to, then turned one on (ASQN_DEV_WCQ_WH).
+Group-by query. You asked for a query that groups by load date and subscriber ID, and I wrote one for you.
+Important: I never confirmed the real column names. LOAD_DT and SUBSCRIBER_ID were my guesses, and the query wasn't run. Check the names on the table page before you use it or talk about it.
+
+SQL commands used
+Command	Purpose
+SELECT COUNT(*) FROM ...	Count rows in a table
+SELECT ... FROM INFORMATION_SCHEMA.COLUMNS WHERE ...	Look up a table's columns (failed here)
+SHOW WAREHOUSES	List the warehouses your role can use
+USE WAREHOUSE ...	Set the compute warehouse for the session
+SELECT ..., COUNT(*) ... GROUP BY ... ORDER BY ...	Count rows per load date and subscriber (written, not run)
+Resume skills that match this chat
+SQL / Snowflake: row counts, grouping, metadata lookups through INFORMATION_SCHEMA, and choosing a warehouse.
+Snowflake Cortex Code: you used it as an AI assistant to write and run SQL. That fits the "AI & Data Governance" line on your resume.
+Healthcare data: the table holds Epic patient event data in a RAW layer, which ties to your healthcare domain experience.
+Data quality (loosely): grouping by load date and subscriber is a common way to check how much data each load brought in and to spot duplicates.
+Nothing else on your resume came up here: no Python, Alteryx, APIs, RBAC, PHI masking, query tuning or migrations.
+
+How you could describe it in an interview
+"When I validate raw-layer healthcare tables in Snowflake, I start with row counts. Then I group by load date and member or subscriber ID to check how much each load brought in and to find duplicates. I use Snowflake Cortex Code to speed up writing those queries."
+
+Only say this if it matches how you actually work. Your resume bullets, like the 50+ pipelines and the 40% faster queries, have to be backed by your real work, not by this chat.
+
+
+
+SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COMMENT, t.COMMENT AS TABLE_COMMENT, t.CREATED, t.LAST_ALTERED
+FROM ASQN_DEV_QUALITY_DB.INFORMATION_SCHEMA.COLUMNS c
+JOIN ASQN_DEV_QUALITY_DB.INFORMATION_SCHEMA.TABLES t
+  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+WHERE c.TABLE_SCHEMA = 'RAW' AND c.TABLE_NAME = 'EPIC_KELSEY_PATIENT_EVENT'
+ORDER BY c.ORDINAL_POSITION;
+
+DESCRIBE TABLE ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT;
+
+ is a raw-layer table of healthcare quality measure results at the member level. It stores measure outcome data from Epic (the EHR system) for Kelsey-Seybold members, matched to WellMed member IDs. I'm reading "Kelsey" as Kelsey-Seybold Clinic, which is an inference from the name. It has 38 columns and 595,277 rows.
+
+Each row is one member's result for one quality measure in one report month, such as whether a member met a care gap measure.
+
+Main column groups:
+
+Group	Columns	Meaning
+Member IDs	GMPI_ID, PERSON_ID, SUBSCRIBER_ID	WellMed member ID, person ID used across files, insurance card number
+Measure	MEASURE_NAME, MEASURE_VERSION, MEASUREMENT_PERIOD_PATTERN	Which quality measure, its yearly edition, and its time window
+Scoring	NUMERATOR_VALUE, DENOMINATOR_VALUE, DENOMINATOR_EXCLUSION, DENOMINATOR_EXCEPTION	Whether the member met the measure, was eligible for it, or was excluded
+Clinical dates	EVENT_DATE, EVENT_DATE_2, LAST_RELEVANT_SERVICE_DATE, CLINICAL_DUE_DATE, METRIC_DATE	When the qualifying event and last service happened, and when the next service is due
+Source tracing	EVENT_SOURCE_ID_DIAG/PROC, EVENT_SOURCE_TABLE_DIAG/PROC and the _2 versions	Links back to the diagnosis and procedure records behind the result
+Business	LINE_OF_BUSINESS, BENEFIT_PLAN, PRODUCT_LINE, EMPLOYER_GROUP, PROGRAM_ID	Plan and product details
+Audit	LOAD_DATE, INSERT_DATE/USER, UPDATE_DATE/USER, USER_STORY	When and by whom each row was loaded, plus the user story that loaded it
+Some columns only apply to two measures, CBP (Controlling Blood Pressure) and GSD (Glycemic Status for Diabetes). These are HEDIS / CMS Stars measures, so this table likely feeds Stars quality reporting. METRIC_DATE is used to reconcile results against Epic's ePRG report.
+
+Fix to my earlier query: the load date column is LOAD_DATE, not LOAD_DT, which I had guessed. SUBSCRIBER_ID was right. The corrected query:
+
+sql
+SELECT LOAD_DATE, SUBSCRIBER_ID, COUNT(*) AS record_count
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+GROUP BY LOAD_DATE, SUBSCRIBER_ID
+ORDER BY LOAD_DATE, SUBSCRIBER_ID;
+For interviews, this connects to the CMS Stars quality reporting on your resume. You could describe it as validating raw member-level HEDIS measure results (numerator and denominator) loaded from Epic into Snowflake.
+
+
+What Kelsey-Seybold is
+Kelsey-Seybold Clinic is a large multispecialty physician group in the Houston, Texas area, with primary care, specialists, labs and pharmacy across many clinics. It is known for value-based care, where providers are paid for keeping patients healthy and meeting quality targets rather than just for each visit. I believe Optum, part of UnitedHealth Group, has acquired or agreed to acquire it, but I can't check that from here. Confirm the current relationship internally before mentioning it in an interview.
+
+Why its data is in your table
+Health plans are scored on quality measures like HEDIS and CMS Medicare Stars. Examples are blood pressure control (CBP) and diabetes glucose control (GSD). Much of the evidence for those measures lives in the provider's clinical records, not in claims: blood pressure readings, lab results and diagnoses.
+
+So the table probably exists for this reason: Kelsey-Seybold sends measure results from its Epic system for members it treats. Those rows are matched to UHG/WellMed member IDs (GMPI_ID, SUBSCRIBER_ID) so the quality team can:
+
+see which members have open care gaps, such as being due for a blood pressure check
+count the results toward Stars and HEDIS scores
+reconcile the results against Epic's own report, using METRIC_DATE
+That reasoning comes from the column comments and from how the industry normally works. I haven't seen any internal documentation for this table.
+
+WellMed is an Optum-owned medical group in Texas focused on Medicare Advantage patients. GMPI_ID is described as the "WellMed unique member identifier," which is why WellMed IDs appear here.
+
+What Epic is
+Epic Systems is a software company in Verona, Wisconsin, and the most widely used Electronic Health Record (EHR) system in US hospitals and large clinics. An EHR is the digital patient chart. It holds:
+
+visits, diagnoses (ICD-10) and procedures (CPT)
+vitals such as blood pressure, lab results and medications
+scheduling, billing and quality reporting
+Epic has built-in quality reporting. The "ePRG report" mentioned in the METRIC_DATE comment is one of its reports, so this data comes from Kelsey-Seybold's Epic quality logic.
+
+How you could say it in an interview
+"I worked with provider-sourced clinical quality data from Kelsey-Seybold's Epic EHR, loaded into Snowflake. It holds member-level HEDIS/Stars measure results, like numerator and denominator flags for blood pressure and diabetes measures. We matched it to our member IDs and validated the loads, for example with row counts and duplicate checks by load date and subscriber, to support Stars quality reporting."
+
+Change this to match what you actually did with the table.
+
+-- Set the compute warehouse (queries fail without one)
+SHOW WAREHOUSES;
+USE WAREHOUSE ASQN_DEV_WCQ_WH;
+
+-- Total row count
+SELECT COUNT(*) AS record_count
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT;
+-- Result: 595,277
+
+-- Inspect the table structure and column comments
+DESCRIBE TABLE ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT;
+
+-- Record count per load date and subscriber
+SELECT LOAD_DATE, SUBSCRIBER_ID, COUNT(*) AS record_count
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+GROUP BY LOAD_DATE, SUBSCRIBER_ID
+ORDER BY LOAD_DATE, SUBSCRIBER_ID;
+
+-- Rows per load (volume trend, spotting missing or partial loads)
+SELECT LOAD_DATE, COUNT(*) AS rows_loaded, COUNT(DISTINCT PERSON_ID) AS members
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+GROUP BY LOAD_DATE
+ORDER BY LOAD_DATE DESC;
+
+-- Duplicate check: one row expected per member + measure + report month
+SELECT PERSON_ID, MEASURE_NAME, REPORT_MONTH, COUNT(*) AS cnt
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+GROUP BY PERSON_ID, MEASURE_NAME, REPORT_MONTH
+HAVING COUNT(*) > 1;
+
+-- Null checks on key fields
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT_IF(SUBSCRIBER_ID IS NULL) AS null_subscriber,
+    COUNT_IF(GMPI_ID IS NULL) AS null_gmpi,
+    COUNT_IF(EVENT_DATE IS NULL) AS null_event_date
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT;
+
+-- Measure compliance rate (HEDIS-style)
+SELECT
+    MEASURE_NAME,
+    REPORT_MONTH,
+    SUM(DENOMINATOR_VALUE) AS eligible,
+    SUM(DENOMINATOR_EXCLUSION) AS excluded,
+    SUM(NUMERATOR_VALUE) AS compliant,
+    ROUND(SUM(NUMERATOR_VALUE)
+        / NULLIF(SUM(DENOMINATOR_VALUE) - SUM(DENOMINATOR_EXCLUSION), 0) * 100, 2) AS compliance_pct
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+GROUP BY MEASURE_NAME, REPORT_MONTH
+ORDER BY REPORT_MONTH DESC, MEASURE_NAME;
+
+-- Open care gaps: eligible, not yet compliant, due soon
+SELECT SUBSCRIBER_ID, MEASURE_NAME, LAST_RELEVANT_SERVICE_DATE, CLINICAL_DUE_DATE
+FROM ASQN_DEV_QUALITY_DB.RAW.EPIC_KELSEY_PATIENT_EVENT
+WHERE DENOMINATOR_VALUE = 1
+  AND NUMERATOR_VALUE = 0
+  AND COALESCE(DENOMINATOR_EXCLUSION, 0) = 0
+  AND CLINICAL_DUE_DATE <= DATEADD(day, 30, CURRENT_DATE());
+
+The compliance formula is a simplified version. Real HEDIS logic also handles exceptions and measure-specific rules.
+
+3. Business questions
+Q: What does this table represent? Each row is one member's result for one quality measure in one report month. The data comes from Kelsey-Seybold's Epic EHR and is matched to our member IDs. It shows whether the member was eligible for the measure (denominator), met it (numerator), or was excluded.
+
+Q: Why does the business care about it? HEDIS and CMS Stars scores depend on these measures. Stars ratings affect Medicare Advantage bonus payments and how members choose plans. The data shows which members have open care gaps so outreach teams can contact them before the measurement year ends.
+
+Q: What are CBP and GSD? CBP is Controlling High Blood Pressure: hypertensive members whose last blood pressure reading is under the target. GSD is Glycemic Status Assessment for Diabetes: diabetic members whose last glucose or HbA1c result is in control. Both are high-weight Stars measures, which is why the table has extra columns for them.
+
+Q: What's the difference between an exclusion and an exception? An exclusion removes the member from the denominator before checking compliance, for example hospice or advanced illness. An exception removes them only if they did not meet the numerator, for example for a documented medical reason.
+
+Q: Why use provider (Epic) data instead of claims? Claims show that a service happened but usually not the result, such as the actual blood pressure value. Clinical data from the EHR fills that gap, which improves measure accuracy and closes gaps that claims would miss.
+
+Q: How would someone use this data?
+
+Care gap lists for outreach, which ties to your SMS campaign work
+Compliance trends by measure, plan or product line
+Reconciling against Epic's own report using METRIC_DATE
+4. Technical questions
+Q: How did you validate this table? I start with total row counts, then counts per LOAD_DATE to catch missing or partial loads. I group by LOAD_DATE and SUBSCRIBER_ID to find unexpected repeats, run duplicate checks on the business key (member + measure + report month), and run null checks on key IDs and dates.
+
+Q: What does "RAW" mean? It's the landing layer: data loaded close to how the source sent it, with audit columns added. Cleaning, deduplication and business logic happen in later layers, like Bronze, Silver and Gold in a Medallion setup.
+
+Q: What are the audit columns for? INSERT_DATE/USER, UPDATE_DATE/USER and LOAD_DATE are filled automatically by defaults (CURRENT_USER(), and the current timestamp converted to Central time). USER_STORY links each load to the work item that created it. Together they show lineage and support compliance audits.
+
+Q: How is the primary key generated? EPIC_KELSEY_PATIENT_EVENT_ID defaults to EPIC_KELSEY_PATIENT_EVENT_SEQ.NEXTVAL, a Snowflake sequence. It's a surrogate key, so it doesn't prevent business duplicates. That's why the separate duplicate check matters.
+
+Q: Why did your query fail at first? No warehouse was active in the session. In Snowflake, compute (warehouses) is separate from storage, so I ran SHOW WAREHOUSES and USE WAREHOUSE. DESCRIBE TABLE worked without one because it only reads metadata.
+
+Q: COUNT(*) vs COUNT(column) vs COUNT(DISTINCT column)? COUNT(*) counts all rows. COUNT(column) skips NULLs. COUNT(DISTINCT column) counts unique non-null values, for example unique members versus total rows.
+
+Q: Why use NULLIF in the rate calculation? To avoid divide-by-zero errors. If the denominator is 0, the result becomes NULL instead of an error.
+
+Q: How would you speed up queries on a large table like this?
+
+Select only the columns you need instead of SELECT *, since Snowflake stores data by column
+Filter on LOAD_DATE or REPORT_MONTH so Snowflake can skip unneeded micro-partitions
+Consider a clustering key on REPORT_MONTH if the table grows very large
+Use the query profile to find scans and spills
+Size the warehouse to the workload
+Q: How do you protect PHI here? SUBSCRIBER_ID (the card number) and member IDs are PHI. Protection comes from role-based access (you were using a developer role in a DEV database), masking policies on sensitive columns, and least privilege. In this table the policy name field is empty for every column, so no masking policy is applied directly.
+
+Q: Did you use AI tools? Yes, Snowflake Cortex Code, to explore metadata and write validation SQL faster. I checked the output against the real schema: its first query guessed LOAD_DT, and the real column is LOAD_DATE. That's a good honest example of checking AI output.
+
+5. Being honest in the interview
+This chat only covers exploring and validating this one table. If you're asked about pipelines that load it, transformations, or how it feeds Stars reports, answer from your real project work. Anything you claim should match what you actually did.
+
+Here's what this chat and your worksheet show, matched to your resume. I've only included things that are actually visible here. Use them as talking points, but describe them in your own words based on what you really did.
+
+What this chat confirms from your resume
+Resume claim	Evidence here
+Snowflake SQL	Every query in your worksheet and this chat
+Schema administration	ALTER TABLE ... ADD COLUMN, DESCRIBE TABLE, GET_DDL, checking column types and lengths
+RBAC	SHOW GRANTS ON VIEW on the EPIC Kelsey access views, working under a developer role
+Automated data quality checks	Null checks, value distributions, min/max/avg profiling
+Healthcare domain / CMS Stars	ONE_TEAM_CORE with MAC/MAD/MAH prediction columns (the Stars medication adherence measures), EPIC Kelsey roster, demographics and patient event data
+Medallion-style layering	RAW, DBO, CLEANSED and ACCESS schemas, plus DEV and PRD databases
+Vendor data / outreach pipelines	VENDOR_RAW_RESPONSE_LGC, the VENDOR_SCHEMA metadata table, CAMPAIGN_TARGET tables
+PHI governance	Data goes from raw to cleansed tables, and people only see it through secured ACCESS views
+Streamlit	A SDRP_PRD_STREAMLIT_DB database exists. Only you know whether you built the app in it.
+SQL commands you used, grouped for interview answers
+1. Data profiling and quality checks
+
+COUNT(*) vs COUNT(column)           -- how many values are null
+MIN / MAX / AVG                     -- check values are in a sensible range
+ARRAY_AGG(DISTINCT col)             -- list the distinct values
+GROUP BY col, COUNT(*)              -- value distribution (MEMBER_LEGAL_SEX_NEW: F=13,370, M=10,218)
+UNION ALL                           -- combine MAC/MAD/MAH checks into one report
+
+2. Reconciliation (raw vs view)
+SELECT (SELECT COUNT(*) FROM ACCESS.VW_WM_CURO),
+       (SELECT COUNT(*) FROM RAW.CURO_RAW);
+Talking point: "I checked row counts between the raw layer and the consumption view to confirm no data was lost."
+
+3. Metadata and schema checks
+
+INFORMATION_SCHEMA.COLUMNS          -- does a column exist, what type and length
+SHOW DATABASES / SHOW TABLES / SHOW VIEWS
+DESCRIBE TABLE, GET_DDL
+Example: you checked the length of TRACKING_ID across vendor and CAMPAIGN_TARGET tables to make sure it matched everywhere, so values wouldn't be cut off.
+
+4. Impact analysis before a change
+SNOWFLAKE.ACCOUNT_USAGE.OBJECT_DEPENDENCIES   -- what depends on EPMP_RAW_OLD
+SHOW TABLES LIKE 'EPMP_RAW_OLD' ...
+DROP TABLE ...                                 -- only after confirming nothing used it
+Talking point: "Before dropping old tables, I checked for downstream dependencies so nothing would break."
+
+5. Data fixes / DDL changes
+
+ALTER TABLE ... ADD COLUMN MEMBER_LEGAL_SEX_NEW VARCHAR(1) COMMENT 'Patient''s legal sex.';
+
+You then confirmed the column was added and populated in ASQN_DEV_QUALITY_DB.CLEANSED.EPIC_KELSEY_ROSTER_CLNSD.
+
+6. Config-driven control with audit columns
+
+sql
+
+UPDATE CFG_VW_CONTROL
+SET MAX_DISPLAY_DATE = '9999-12-31',
+    UPDATE_DATE = CURRENT_TIMESTAMP(),
+    UPDATE_USER = '...'
+WHERE VIEW_NAME = 'VW_NANPA_AREA_CODE';
+
+
+
+Talking point: "Our views were controlled by a config table that set how far the data was shown, and every change recorded who made it and when."
+
+Sample answer for "How do you validate data?"
+"When a column is added or a data fix goes in, I first confirm the change through INFORMATION_SCHEMA. Then I profile the data: null counts, distinct values and distributions. For example, after adding legal sex to our EPIC roster cleansed table, I confirmed only M/F values and no nulls across about 23K members. I also reconcile counts between the raw tables and the access views, and I check dependencies before retiring any object."
+
+Not visible in this chat
+None of these appear here, so be ready to give your own examples: Alteryx workflows, Python REST API work with EPMP and Optum SMS, Gryphon/Litigator scrubbing, query tuning, the SQL Server to Snowflake migration, and anything from your MongoDB, Databricks or project work.
+
+
+
+Part 2: Business questions
+Q1. What business problem was your team solving?
+
+We support quality and member outreach programs. The aim is to improve CMS Star Ratings and close care gaps for Medicare members. We bring in member data from EHR sources like EPIC (Kelsey-Seybold), from vendors and from prediction models. We clean it and publish it through secured views, and outreach and analytics teams use those views to target members.
+
+Q2. What are MAC, MAD and MAH, and why do they matter?
+
+They're CMS Part D Star measures for medication adherence: cholesterol (statins), diabetes medications, and hypertension (RAS antagonists). A member counts as adherent when they cover at least 80% of days with medication. These measures carry a lot of weight in the Star rating, and the rating affects plan bonus payments. So predicting which members are likely to fail lets us reach out before the measurement year ends.
+
+Q3. Why does a field like legal sex matter?
+
+Gender drives several quality measures and member matching. Breast cancer screening only applies to women, for example. If the value is wrong, members end up in the wrong measure groups or get the wrong outreach. The fix added a clean MEMBER_LEGAL_SEX_NEW column next to the original. That kept the old value for audit and gave downstream users a reliable field. After the change I checked about 23.6K roster rows: only M/F values, no nulls.
+
+Q4. How do you make sure business users only see data they should?
+
+We use layers. Data lands in RAW, gets standardized in DBO/CLEANSED, and users only query views in the ACCESS schema. Access is granted through roles, and I review it with SHOW GRANTS. A config table also controls what each view shows, such as the maximum display date. That lets us change what consumers see without rewriting the views.
+
+Q5. A stakeholder asks for a new field like CAMPAIGN_NAME. How do you handle it?
+
+First I check whether it already exists, possibly under another name, so we don't create duplicates. I searched every database's INFORMATION_SCHEMA and it wasn't anywhere. Next I confirm the source, the definition, the data type and which tables need it. Then I add it in DEV, check it, and promote it to PRD through our change process.
+
+Q6. Tell me about a time you prevented a production issue.
+
+Before dropping an old table, EPMP_RAW_OLD, I checked OBJECT_DEPENDENCIES and searched the related views. That made sure no view or process still used it. I only dropped it once I'd confirmed that. This kind of check stops a cleanup from silently breaking reports.
+
+Part 3: Technical questions
+Q1. How do you check a column exists and has the right type?
+
+I query INFORMATION_SCHEMA.COLUMNS with the schema, table and column name. It returns the data type, length and comment. DESCRIBE TABLE also works for one table. INFORMATION_SCHEMA is up to date in real time, but it only covers one database.
+
+Q2. How would you find a column across every database?
+
+With access to SNOWFLAKE.ACCOUNT_USAGE.COLUMNS, one query covers the whole account (filter DELETED IS NULL). ACCOUNT_USAGE data can lag by up to a few hours. My role didn't have that access, so I combined each database's INFORMATION_SCHEMA with UNION ALL.
+
+Q3. What's the difference between COUNT(*) and COUNT(column)?
+
+COUNT(*) counts every row. COUNT(column) skips nulls. Putting them side by side gives the null rate for each column in one pass, which is how I profiled the prediction columns.
+
+Q4. Why UNION ALL instead of UNION?
+
+UNION removes duplicates, which takes an extra sort or hash step. My MAC/MAD/MAH rows were already distinct, so UNION ALL is faster and gives the right result.
+
+Q5. What does ARRAY_AGG(DISTINCT ...) do?
+
+It collects the distinct values into one array per group. That's an easy way to see every possible failure code without running a separate GROUP BY.
+
+Q6. How do you reconcile a view against its source?
+
+I compare row counts with scalar subqueries in one SELECT. If they don't match, I look at the view's filters (for example the config-driven display date), the joins that may add or drop rows, and duplicate keys. For deeper checks I compare key-level data with EXCEPT or MINUS.
+
+Q7. What's risky about DROP TABLE, and how do you protect against it?
+
+It can break views and pipelines that depend on the table. I check OBJECT_DEPENDENCIES and search for related views first. Snowflake also has Time Travel: these databases keep data for 10 days, so a mistaken drop can be reversed with UNDROP TABLE.
+
+Q8. Is ALTER TABLE ADD COLUMN expensive in Snowflake?
+
+No. It's a metadata-only change, so it doesn't rewrite the data. Existing rows show NULL until the column is filled with an UPDATE or by the pipeline. That's why I checked the value distribution afterwards, to confirm it was actually populated.
+
+Q9. Why VARCHAR(1) for legal sex?
+
+It's a one-character code (M/F), so the length documents what's expected and rejects bad values. In Snowflake the declared length doesn't affect storage. It's mainly a data contract.
+
+Q10. Why compare TRACKING_ID lengths across tables?
+
+When data moves from vendor tables into campaign target tables, a shorter column downstream makes the load fail or cuts off the value. I checked CHARACTER_MAXIMUM_LENGTH in both databases to confirm the column matched end to end.
+
+Q11. Why compare DEV and PRD view DDL with GET_DDL?
+
+To catch differences between environments before deploying. If the PRD view logic differs from DEV, testing in DEV doesn't prove much. GET_DDL gives the exact definition to compare.
+
+Q12. How do you handle auditability in config changes?
+
+Every UPDATE to the control table also sets UPDATE_DATE = CURRENT_TIMESTAMP() and UPDATE_USER. That way we always know who changed what and when, which matters in a PHI environment.
+
+Q13. What does the 9999-12-31 date mean?
+
+It's a "no end date" placeholder. Setting MAX_DISPLAY_DATE to it means the view shows everything with no date cutoff. It's a common pattern for open-ended or currently active records.
+
+Q14. Walk me through your data quality checklist.
+
+Structure: the column exists with the right type and length.
+Completeness: null rates using COUNT(*) vs COUNT(col).
+Validity: distinct values and min/max ranges.
+Reconciliation: row counts from source to target.
+Access: grants on the consumer views.
+Impact: dependencies before any destructive change.
+These answers come from the queries visible here. For your bigger resume items, like the Alteryx workflows, the Python EPMP API work and the SQL Server to Snowflake migration, prepare your own examples with real numbers.
+
+
+
+Part 1: Code you worked on
+1. Profiling the CMS Stars medication adherence predictions (MAC / MAD / MAH)
+
+-- How many rows have each prediction populated (null check)
+SELECT
+  COUNT(*)               AS total_rows,
+  COUNT(MAC_PRED_OUTPUT) AS mac_output_populated,
+  COUNT(MAC_PRED_FAIL)   AS mac_fail_populated,
+  COUNT(MAD_PRED_OUTPUT) AS mad_output_populated,
+  COUNT(MAD_PRED_FAIL)   AS mad_fail_populated,
+  COUNT(MAH_PRED_OUTPUT) AS mah_output_populated,
+  COUNT(MAH_PRED_FAIL)   AS mah_fail_populated
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.ONE_TEAM_CORE;
+
+-- Range check plus distinct fail values per measure, in one result
+SELECT 'MAC' AS measure,
+       MIN(MAC_PRED_OUTPUT) AS min_output, MAX(MAC_PRED_OUTPUT) AS max_output,
+       AVG(MAC_PRED_OUTPUT) AS avg_output,
+       COUNT(DISTINCT MAC_PRED_FAIL) AS distinct_fail_values,
+       ARRAY_AGG(DISTINCT MAC_PRED_FAIL) AS fail_values
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.ONE_TEAM_CORE
+WHERE MAC_PRED_OUTPUT IS NOT NULL
+UNION ALL
+SELECT 'MAD', MIN(MAD_PRED_OUTPUT), MAX(MAD_PRED_OUTPUT), AVG(MAD_PRED_OUTPUT),
+       COUNT(DISTINCT MAD_PRED_FAIL), ARRAY_AGG(DISTINCT MAD_PRED_FAIL)
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.ONE_TEAM_CORE
+WHERE MAD_PRED_OUTPUT IS NOT NULL
+UNION ALL
+SELECT 'MAH', MIN(MAH_PRED_OUTPUT), MAX(MAH_PRED_OUTPUT), AVG(MAH_PRED_OUTPUT),
+       COUNT(DISTINCT MAH_PRED_FAIL), ARRAY_AGG(DISTINCT MAH_PRED_FAIL)
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.ONE_TEAM_CORE
+WHERE MAH_PRED_OUTPUT IS NOT NULL;
+
+2. Config-driven view control
+SELECT * FROM ASQN_DEV_CFG_DB.DBO.CFG_VW_CONTROL WHERE VIEW_NAME = 'VW_WM_CURO';
+
+UPDATE ASQN_DEV_CFG_DB.DBO.CFG_VW_CONTROL
+SET MAX_DISPLAY_DATE = '9999-12-31',
+    UPDATE_DATE      = CURRENT_TIMESTAMP(),
+    UPDATE_USER      = 'SUJATHA_MARIMUTHU@UHC.COM'
+WHERE VIEW_NAME = 'VW_NANPA_AREA_CODE';
+3. Raw vs access view reconciliation
+
+SELECT
+  (SELECT COUNT(*) FROM ASQN_DEV_ORCHESTRATION_DB.ACCESS.VW_WM_CURO) AS view_row_count,
+  (SELECT COUNT(*) FROM ASQN_DEV_ORCHESTRATION_DB.RAW.CURO_RAW)      AS raw_table_row_count;
+
+4. Impact analysis before dropping an old table
+
+-- What depends on this table?
+SELECT REFERENCING_DATABASE_NAME, REFERENCING_SCHEMA_NAME,
+       REFERENCING_OBJECT_NAME, REFERENCING_OBJECT_DOMAIN
+FROM SNOWFLAKE.ACCOUNT_USAGE.OBJECT_DEPENDENCIES
+WHERE REFERENCED_OBJECT_NAME = 'EPMP_RAW_OLD'
+  AND REFERENCED_DATABASE_NAME = 'ASQN_DEV_ORCHESTRATION_DB';
+
+-- Where does it live, and which views might use it?
+SHOW TABLES LIKE 'EPMP_RAW_OLD' IN DATABASE ASQN_DEV_ORCHESTRATION_DB;
+SHOW VIEWS  LIKE '%EPMP%'       IN ASQN_DEV_ORCHESTRATION_DB.ACCESS;
+
+-- Drop only after confirming nothing depends on it
+DROP TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.EPMP_RAW_OLD;
+5. Vendor schema metadata (LGC vendor)
+DESCRIBE TABLE ASQN_DEV_VENDOR_DB.DBO.VENDOR_RAW_RESPONSE_LGC;
+
+SELECT *
+FROM ASQN_DEV_VENDOR_DB.DBO.VENDOR_SCHEMA
+WHERE VENDOR_NAME = 'LGC'
+  AND TABLE_NAME = 'VENDOR_RAW_RESPONSE_LGC'
+  AND COLUMN_NAME_TABLE = 'LANGUAGE';
+
+6. Access and grants review (EPIC Kelsey views)
+
+SHOW GRANTS ON VIEW ASQN_DEV_QUALITY_DB.ACCESS.VW_WM_EPIC_KELSEY_DEMOGRAPHICS;
+SHOW GRANTS ON VIEW ASQN_DEV_QUALITY_DB.ACCESS.VW_WM_EPIC_KELSEY_PATIENT_EVENT;
+
+-- Compare DEV against the PRD definition
+SELECT GET_DDL('VIEW', 'ASQN_PRD_QUALITY_DB.ACCESS.VW_WM_EPIC_KELSEY_PATIENT_EVENT');
+
+7. Column length check across tables (TRACKING_ID)
+
+SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH
+FROM ASQN_DEV_VENDOR_DB.INFORMATION_SCHEMA.COLUMNS
+WHERE COLUMN_NAME = 'TRACKING_ID' AND TABLE_SCHEMA = 'DBO'
+ORDER BY TABLE_NAME;
+
+SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH
+FROM ASQN_DEV_ORCHESTRATION_DB.INFORMATION_SCHEMA.COLUMNS
+WHERE COLUMN_NAME = 'TRACKING_ID' AND TABLE_SCHEMA = 'DBO'
+  AND TABLE_NAME IN ('CAMPAIGN_TARGET', 'CAMPAIGN_TARGET_2023');
+
+8. Checking the legal sex data fix (EPIC Kelsey roster)
+
+-- Was the column added?
+SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COMMENT
+FROM ASQN_DEV_QUALITY_DB.INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'CLEANSED'
+  AND TABLE_NAME  = 'EPIC_KELSEY_ROSTER_CLNSD'
+  AND COLUMN_NAME = 'MEMBER_LEGAL_SEX_NEW';
+-- Result: VARCHAR(1), comment "Patient's legal sex."
+
+-- Is it populated? (Result: F = 13,370, M = 10,218, no nulls)
+SELECT MEMBER_LEGAL_SEX_NEW, COUNT(*) AS row_count
+FROM ASQN_DEV_QUALITY_DB.CLEANSED.EPIC_KELSEY_ROSTER_CLNSD
+GROUP BY MEMBER_LEGAL_SEX_NEW
+ORDER BY row_count DESC;
+
+-- The DDL for this kind of change
+ALTER TABLE ASQN_DEV_QUALITY_DB.CLEANSED.EPIC_KELSEY_ROSTER_CLNSD
+  ADD COLUMN MEMBER_LEGAL_SEX_NEW VARCHAR(1) COMMENT 'Patient''s legal sex.';
+
+
+9. Searching every database for a column (CAMPAIGN_NAME)
+-- INFORMATION_SCHEMA covers only one database, so combine them
+SELECT 'ASQN_DEV_ORCHESTRATION_DB' AS db, TABLE_SCHEMA, TABLE_NAME
+FROM ASQN_DEV_ORCHESTRATION_DB.INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME = 'CAMPAIGN_NAME'
+UNION ALL
+SELECT 'ASQN_DEV_QUALITY_DB', TABLE_SCHEMA, TABLE_NAME
+FROM ASQN_DEV_QUALITY_DB.INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME = 'CAMPAIGN_NAME'
+UNION ALL
+SELECT 'ASQN_DEV_VENDOR_DB', TABLE_SCHEMA, TABLE_NAME
+FROM ASQN_DEV_VENDOR_DB.INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME = 'CAMPAIGN_NAME';
+-- ...repeat for each database
+
+-- With ACCOUNT_USAGE access, one query covers the whole account
+SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME
+FROM SNOWFLAKE.ACCOUNT_USAGE.COLUMNS
+WHERE COLUMN_NAME = 'CAMPAIGN_NAME' AND DELETED IS NULL;
+
+Part 2: Business questions
+Q1. What business problem was your team solving?
+
+We support quality and member outreach programs. The aim is to improve CMS Star Ratings and close care gaps for Medicare members. We bring in member data from EHR sources like EPIC (Kelsey-Seybold), from vendors and from prediction models. We clean it and publish it through secured views, and outreach and analytics teams use those views to target members.
+
+Q2. What are MAC, MAD and MAH, and why do they matter?
+
+They're CMS Part D Star measures for medication adherence: cholesterol (statins), diabetes medications, and hypertension (RAS antagonists). A member counts as adherent when they cover at least 80% of days with medication. These measures carry a lot of weight in the Star rating, and the rating affects plan bonus payments. So predicting which members are likely to fail lets us reach out before the measurement year ends.
+
+Q3. Why does a field like legal sex matter?
+
+Gender drives several quality measures and member matching. Breast cancer screening only applies to women, for example. If the value is wrong, members end up in the wrong measure groups or get the wrong outreach. The fix added a clean MEMBER_LEGAL_SEX_NEW column next to the original. That kept the old value for audit and gave downstream users a reliable field. After the change I checked about 23.6K roster rows: only M/F values, no nulls.
+
+Q4. How do you make sure business users only see data they should?
+
+We use layers. Data lands in RAW, gets standardized in DBO/CLEANSED, and users only query views in the ACCESS schema. Access is granted through roles, and I review it with SHOW GRANTS. A config table also controls what each view shows, such as the maximum display date. That lets us change what consumers see without rewriting the views.
+
+Q5. A stakeholder asks for a new field like CAMPAIGN_NAME. How do you handle it?
+
+First I check whether it already exists, possibly under another name, so we don't create duplicates. I searched every database's INFORMATION_SCHEMA and it wasn't anywhere. Next I confirm the source, the definition, the data type and which tables need it. Then I add it in DEV, check it, and promote it to PRD through our change process.
+
+Q6. Tell me about a time you prevented a production issue.
+
+Before dropping an old table, EPMP_RAW_OLD, I checked OBJECT_DEPENDENCIES and searched the related views. That made sure no view or process still used it. I only dropped it once I'd confirmed that. This kind of check stops a cleanup from silently breaking reports.
+
+Part 3: Technical questions
+Q1. How do you check a column exists and has the right type?
+
+I query INFORMATION_SCHEMA.COLUMNS with the schema, table and column name. It returns the data type, length and comment. DESCRIBE TABLE also works for one table. INFORMATION_SCHEMA is up to date in real time, but it only covers one database.
+
+Q2. How would you find a column across every database?
+
+With access to SNOWFLAKE.ACCOUNT_USAGE.COLUMNS, one query covers the whole account (filter DELETED IS NULL). ACCOUNT_USAGE data can lag by up to a few hours. My role didn't have that access, so I combined each database's INFORMATION_SCHEMA with UNION ALL.
+
+Q3. What's the difference between COUNT(*) and COUNT(column)?
+
+COUNT(*) counts every row. COUNT(column) skips nulls. Putting them side by side gives the null rate for each column in one pass, which is how I profiled the prediction columns.
+
+Q4. Why UNION ALL instead of UNION?
+
+UNION removes duplicates, which takes an extra sort or hash step. My MAC/MAD/MAH rows were already distinct, so UNION ALL is faster and gives the right result.
+
+Q5. What does ARRAY_AGG(DISTINCT ...) do?
+
+It collects the distinct values into one array per group. That's an easy way to see every possible failure code without running a separate GROUP BY.
+
+Q6. How do you reconcile a view against its source?
+
+I compare row counts with scalar subqueries in one SELECT. If they don't match, I look at the view's filters (for example the config-driven display date), the joins that may add or drop rows, and duplicate keys. For deeper checks I compare key-level data with EXCEPT or MINUS.
+
+Q7. What's risky about DROP TABLE, and how do you protect against it?
+
+It can break views and pipelines that depend on the table. I check OBJECT_DEPENDENCIES and search for related views first. Snowflake also has Time Travel: these databases keep data for 10 days, so a mistaken drop can be reversed with UNDROP TABLE.
+
+Q8. Is ALTER TABLE ADD COLUMN expensive in Snowflake?
+
+No. It's a metadata-only change, so it doesn't rewrite the data. Existing rows show NULL until the column is filled with an UPDATE or by the pipeline. That's why I checked the value distribution afterwards, to confirm it was actually populated.
+
+Q9. Why VARCHAR(1) for legal sex?
+
+It's a one-character code (M/F), so the length documents what's expected and rejects bad values. In Snowflake the declared length doesn't affect storage. It's mainly a data contract.
+
+Q10. Why compare TRACKING_ID lengths across tables?
+
+When data moves from vendor tables into campaign target tables, a shorter column downstream makes the load fail or cuts off the value. I checked CHARACTER_MAXIMUM_LENGTH in both databases to confirm the column matched end to end.
+
+Q11. Why compare DEV and PRD view DDL with GET_DDL?
+
+To catch differences between environments before deploying. If the PRD view logic differs from DEV, testing in DEV doesn't prove much. GET_DDL gives the exact definition to compare.
+
+Q12. How do you handle auditability in config changes?
+
+Every UPDATE to the control table also sets UPDATE_DATE = CURRENT_TIMESTAMP() and UPDATE_USER. That way we always know who changed what and when, which matters in a PHI environment.
+
+Q13. What does the 9999-12-31 date mean?
+
+It's a "no end date" placeholder. Setting MAX_DISPLAY_DATE to it means the view shows everything with no date cutoff. It's a common pattern for open-ended or currently active records.
+
+Q14. Walk me through your data quality checklist.
+
+Structure: the column exists with the right type and length.
+Completeness: null rates using COUNT(*) vs COUNT(col).
+Validity: distinct values and min/max ranges.
+Reconciliation: row counts from source to target.
+Access: grants on the consumer views.
+Impact: dependencies before any destructive change.
+These answers come from the queries visible here. For your bigger resume items, like the Alteryx workflows, the Python EPMP API work and the SQL Server to Snowflake migration, prepare your own examples with real numbers.
+
+
+
+We support quality and member outreach programs. The aim is to improve CMS Star Ratings and close care gaps for Medicare members. We bring in member data from EHR sources like EPIC (Kelsey-Seybold), from vendors and from prediction models. We clean it and publish it through secured views, and outreach and analytics teams use those views to target members. why do we get member data from epic or from vendor or pred models
+
+Thinking complete
+Each source gives you information the others can't. A health plan's own data comes mostly from claims, which are bills submitted after care happens. Claims are delayed and leave things out, so you add EHR data, vendor data and predictions to see the whole member.
+
+1. EPIC (EHR from the provider, e.g. Kelsey-Seybold)
+Why: The EHR (electronic health record) shows what happened clinically, often before or without a claim.
+
+Clinical detail claims don't have: lab results (like HbA1c for diabetes control), blood pressure readings, BMI and screening results. Some Stars and HEDIS measures need actual values. "Controlling Blood Pressure" needs the reading itself, not just proof of a visit.
+Speed: EHR data can arrive daily. Claims can take weeks or months.
+Closing gaps already met: if the doctor did a mammogram but the claim hasn't come in, the EHR record shows the gap is already closed, so you don't contact that member.
+Demographics from the source: the provider records legal sex, language, address and phone. That's why the MEMBER_LEGAL_SEX_NEW fix on the Kelsey roster mattered.
+Roster / attribution: the roster shows which members are attributed to that provider group, so outreach can be coordinated with their doctors.
+2. Vendors
+Why: Vendors either do part of the outreach or add information the plan doesn't have.
+
+Running outreach: SMS, calling, mail and translation vendors send campaigns and return response files: delivered, opted out, reached, wrong number. Your VENDOR_RAW_RESPONSE_LGC table and TRACKING_ID fields follow that loop.
+Language and accessibility: a language vendor helps you contact members in their preferred language, which affects engagement and CAHPS (member experience) scores.
+Contact data and compliance: phone checks and TCPA scrubbing (e.g. Gryphon/Litigator) make sure you only text or call numbers you're legally allowed to.
+Pharmacy and other outside data: some fill and adherence data comes from PBMs (pharmacy benefit managers) or other partners.
+3. Prediction models (e.g. MAC/MAD/MAH)
+Why: You can't contact every member, so models show where outreach will make the most difference.
+
+Acting early: Stars adherence measures need 80%+ of days covered across the year. Once a member falls too far behind, they can't recover that year. A model flags likely non-adherence early, while outreach can still help.
+Prioritizing: outreach staff, SMS budget and pharmacist time are limited. Scores let you rank members and focus on those at risk but still able to pass.
+Return on effort: these measures have a big effect on the Star rating, and the rating drives plan bonus payments and member enrollment.
+How they fit together
+Source	Answers	Example use
+Claims (internal)	What care was billed?	Main measure calculation
+EPIC / EHR	What actually happened clinically, and who is the member?	Close gaps faster, accurate demographics, lab values
+Vendors	Can we reach them, and did they respond?	SMS/calls, language, response tracking, compliance
+Prediction models	Who is likely to miss a measure?	Rank outreach (MAC/MAD/MAH)
+The flow: all three sources land in RAW, get cleaned and matched to a single member in DBO/CLEANSED, and are published through secured ACCESS views. Outreach teams then target the right member, through the right channel, in the right language, at the right time, without contacting people whose gap is already closed.
+
+Short interview version
+"Claims alone are late and missing clinical detail. EHR data from partners like Kelsey-Seybold gives us timely clinical results and accurate demographics, so we can close gaps faster and avoid unnecessary outreach. Vendors run and track outreach (SMS, language services, compliance scrubbing) and return response data. Prediction models like MAC/MAD/MAH flag members at risk of missing adherence measures early enough to intervene. Combined, they let us focus limited outreach where it most improves Star ratings and member health."
+
+This is the general industry reasoning. Check the details that are specific to your team, such as which vendors do what and how the models are used, so you can answer follow-up questions confidently.
+
+
