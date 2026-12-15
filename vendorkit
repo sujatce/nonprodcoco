@@ -1,0 +1,441 @@
+I'll read VENDOR_KIT.sql first so I can cover both it and the SMS_OPT_OUT work from this chat.
+
+Read VENDOR_KIT.sql
+You've used a good chunk of your resume in this chat and in VENDOR_KIT.sql. Below is what each piece shows, the SQL commands behind it, and how it lines up with your resume bullets.
+
+1. SMS_OPT_OUT table (worksheet in this chat)
+What it is: A Snowflake table that records every SMS opt-out (unsubscribe) event for UHC member text campaigns. The data comes from the Optum SMS Manager API: the JSON response is turned into a CSV file and loaded into the table.
+
+SQL commands used:
+
+Command	What you did
+USE DATABASE / USE SCHEMA / USE WAREHOUSE	Set the session context
+CREATE OR REPLACE SEQUENCE ... START WITH ... INCREMENT BY 1 ORDER	Generated surrogate keys
+CREATE OR REPLACE TABLE with NOT NULL, DEFAULT, COMMENT, PRIMARY KEY	Schema design and documentation
+DEFAULT seq.NEXTVAL	Auto-incremented the ID column
+DEFAULT CONVERT_TIMEZONE('America/Chicago', CURRENT_TIMESTAMP()), CURRENT_USER()	Audit columns (INSERT/UPDATE date and user)
+ALTER TABLE ... ALTER COLUMN ... SET DEFAULT	Re-pointed the ID default to a new sequence
+ALTER TABLE IF EXISTS ... ADD COLUMN IF NOT EXISTS ... COMMENT	Safe, rerunnable schema change (REPORT_MONTH)
+ALTER TABLE ... DROP COLUMN	Schema rollback
+COMMENT ON COLUMN	Data dictionary / metadata governance
+SELECT COUNT(*) ... GROUP BY file_name, file_creation_date	Load validation: row counts per file and per run
+DELETE ... WHERE file_creation_date = ... then reset the sequence (START WITH 268)	Backed out a bad load and kept IDs continuous
+DROP TABLE / SEQUENCE IF EXISTS	Environment cleanup
+INFORMATION_SCHEMA.COLUMNS query	Metadata discovery: finding REPORT_MONTH across tables
+2. VW_WM_VENDOR_KIT secure view (VENDOR_KIT.sql)
+What it is: A secure view for South Region vendor kit campaigns (lab kits for the CDCA1C, COL and KED quality measures, sent through the vendors LGC and LabCorp). It joins the campaign targets to the raw vendor responses to show when each kit was requested and when it was sent.
+
+SQL techniques used:
+
+CREATE OR REPLACE SECURE VIEW with comments on the view and on each column. Secure views hide the view definition and help govern PHI.
+CTE (WITH KIT_SENT AS) to build the logic in steps.
+UNION ALL to combine two vendor feeds (LGC and LabCorp) that use different column names (DATE_DISPATCH vs SHIP_DATE) into one shape.
+Window function: MAX(CASE ...) OVER (PARTITION BY CAMPAIGN_YEAR, GMPI_ID, MEASURE, TRACKING_ID) gives a HAS_DISPATCH flag. It keeps rows that have a dispatch date and drops null duplicates, while still keeping members who never got one.
+Cleaning dates with mixed formats: COALESCE(TRY_TO_DATE(...)) tries 6 date formats in turn.
+Data-quality flag: IFF(raw IS NOT NULL AND cleansed IS NULL, 1, 0) marks dates that couldn't be parsed.
+LEFT JOIN on a 5-column composite key, so every targeted member stays in the result even if the vendor hasn't responded yet.
+Filtering: IN, UPPER() for case-insensitive matches, SELECT DISTINCT, and the campaign-year filter.
+Something to fix before you mention this file: the comments on KIT_SENT_DATE_RAW and KIT_SENT_DATE_CLEANSED are swapped. The RAW comment describes the parsing and the CLEANSED comment says "raw value as-is". An interviewer probably won't see this, but fix it for accuracy.
+
+3. How this maps to your resume
+Resume claim	Evidence from this work
+Snowflake SQL pipelines with automated data quality checks	Row-count checks per file, the date-mismatch flag, NOT NULL constraints
+Python REST API integration with Optum SMS Manager	SMS_OPT_OUT is loaded from API JSON turned into CSV (FILE_NAME and FILE_CREATION_DATE columns track each load)
+TCPA safe-harbor compliance	SMS_OPT_OUT stores opt-outs so those members are suppressed from texts; there are also the WM_TCPA_SUPPRESS and GRYPHON_LIT_CLEANSED tables in the same schema
+SMS/Text Campaign program (Bravo award)	This is the opt-out table behind that program
+Administered schemas and RBAC	Sequences, PKs, defaults, ALTERs, developer role, secure views
+Zero PHI/PII audit findings	Secure view, metadata comments, audit columns
+Data modeling, mapping and schema design	Table design, combining two vendor feeds, the composite join key
+Healthcare domain (Medicare Advantage, CMS Stars)	MBI, GMPI_ID, contract/PBP, HEDIS measures CDCA1C/COL/KED
+Snowflake Cortex Code	Using CoCo (me) for metadata lookups and DDL checks in this chat
+4. Sample interview answers
+"Tell me about a table you designed." "I designed SMS_OPT_OUT in Snowflake to capture member SMS unsubscribe events from Optum SMS Manager. I used a sequence-backed surrogate primary key and audit columns that default to the Central time zone and the current user. Every column has a comment for governance. Each load is tracked by file name and creation date, so I can check row counts per run. If a load goes wrong, I delete that file's rows and reset the sequence so the IDs stay continuous."
+
+"How do you handle messy vendor data?" "In our vendor kit view, two vendors send dispatch dates in different formats. I used COALESCE over TRY_TO_DATE with six format patterns to standardize them. I also added a mismatch flag for any value that couldn't be parsed, so data-quality problems show up instead of quietly becoming nulls. A window function removes duplicate vendor rows without losing members who haven't been shipped a kit yet."
+
+"How do you make schema changes safely?" "I write rerunnable DDL, like ALTER TABLE IF EXISTS with ADD COLUMN IF NOT EXISTS, and I add the column comment in the same statement. Before adding a column, I check INFORMATION_SCHEMA so its name, data type and definition match the other tables. For example, REPORT_MONTH is a DATE in WM_TCPA_SUPPRESS and WM_UHC_MBR_PHONE, so I used DATE instead of VARCHAR."
+
+What this chat doesn't show: Alteryx, Python/multithreading, Databricks, MongoDB, query tuning and RBAC grants. Those are on your resume, but nothing here demonstrates them, so prepare those stories from your other work.
+
+: A secure view for South Region vendor kit campaigns (lab kits for the CDCA1C, COL and KED quality measures, sent through the vendors LGC and LabCorp). i dont understand twhat the view does or what is vendors menitoned here what is the business here
+
+Thinking complete
+The business problem
+UnitedHealthcare/WellMed runs Medicare Advantage plans. CMS rates those plans with Star Ratings, and part of that rating comes from quality measures (HEDIS) that check whether members got recommended preventive tests. Higher Stars mean more bonus money from CMS. When members skip their screenings, the plan's scores go down. These members are said to have care gaps.
+
+To close those gaps, the plan mails home test kits to members. The member does the test at home and mails it back, and the lab reports the result. That counts toward the quality measure.
+
+The three measures in the view
+Code	Measure	Kit
+CDCA1C	Diabetes care, HbA1c testing (blood sugar control over about 3 months)	Finger-prick blood kit
+COL	Colorectal cancer screening	Stool test kit (FIT)
+KED	Kidney health evaluation for patients with diabetes	Urine/blood kit
+The vendors
+The plan doesn't mail kits itself. It contracts outside companies to ship them, process the samples and report back:
+
+LabCorp: a large national clinical lab company.
+LGC: another kit vendor. The code doesn't spell out the full company name. It's commonly LetsGetChecked, an at-home testing company, but I can't confirm that, so check with your team.
+How the process works
+Your team picks the members who have a care gap and records them in CAMPAIGN_TARGET (business unit = VENDOR, outreach mode = KIT). The CAMPAIGN_START_DATE is the date the request goes to the vendor.
+The vendor ships the kits and sends back response files. These land in VENDOR_RAW_RESPONSE_LGC and VENDOR_RAW_RESPONSE_LABCORP, with the date each kit was actually shipped.
+The view puts the two together, giving one row per targeted member:
+who the member is (GMPI_ID, MBI, name)
+which vendor and which measure or kit
+when the plan asked the vendor to send the kit
+when the vendor actually shipped it (blank if it hasn't shipped yet)
+whether the vendor's date was unreadable (the mismatch flag)
+Why the business cares
+The view comment lists the reasons:
+
+Reporting: how many kits were requested versus shipped, by vendor and measure, and whether vendors are slow.
+Suppression / reducing member abrasion: if a member was just sent a kit, don't also call, text or mail them about the same test. Too much contact annoys members and can hurt satisfaction scores.
+Enterprise minimum-use rules: follow the company's rules on how outreach channels are used.
+History: keep a record of every outreach made to each member.
+Why it's a secure view
+The view holds PHI (names, MBI, insurance ID), so it lives in the ACCESS schema for downstream users. A secure view hides the underlying SQL and tables from the people querying it.
+
+One-line version for interviews
+"I built a secure Snowflake view that tracks at-home lab kit campaigns for diabetes, colorectal and kidney screening measures. It joins our campaign targets with response files from two vendors, LGC and LabCorp, standardizes their different date formats and flags bad data. The team uses it to see which members were sent a kit and when, so we can report on vendor performance, avoid contacting the same member about the same test through other channels, and keep a history for CMS Star Ratings work."
+
+what is a secure view
+
+Thinking complete
+A secure view is a Snowflake view built to protect data and logic. The difference from a regular view is what users can see and how Snowflake runs the query.
+
+Regular view vs secure view
+Regular view	Secure view
+Can users see the SQL definition?	Yes, through GET_DDL or SHOW VIEWS	No. Only the owner role can see it
+Can users tell which tables it reads?	Yes	No, the underlying tables stay hidden
+Query optimizations	All of them	Some are turned off so data can't leak
+Performance	Faster	Can be a bit slower
+Why the optimizations are turned off
+With a regular view, Snowflake may run a user's filter or function before the view's own filters. A clever user could exploit that to infer rows they aren't allowed to see, for example by writing a filter that triggers an error only when a hidden value exists. A secure view always applies its own logic first, so nothing outside the view's result can leak.
+
+Why your vendor kit view is secure
+It exposes PHI (member names, MBI, insurance ID) to downstream users through the ACCESS schema.
+Consumers see only the 15 columns you chose, already filtered to LGC/LabCorp kit campaigns from 2025 onward.
+They can't see that the data comes from CAMPAIGN_TARGET and the raw vendor tables, and they can't see the join or filter logic.
+Secure views are also required if you share data with another Snowflake account (Secure Data Sharing).
+Syntax
+sql
+CREATE OR REPLACE SECURE VIEW db.schema.my_view AS
+SELECT ...;
+
+-- or convert an existing view
+ALTER VIEW db.schema.my_view SET SECURE;
+Interview line: "I used a secure view because it exposed member PHI to downstream teams. It hides the view definition and the source tables, and it stops the optimizer from running user filters early in a way that could leak hidden rows. Users get only the curated, filtered columns they're authorized to see."
+
+Identify the possiblebusness questions adn possible technical questiona which ican get from the interviewer with regards to this chat and answere them properly please
+
+Thinking complete
+These are the questions interviewers are most likely to ask about this work, with answers you can adapt. Anything in [brackets] is a detail only you know, so fill it in with the real fact rather than guessing.
+
+Part 1: Business questions
+1. What business problem were you solving? "WellMed and UHC run Medicare Advantage plans, and CMS rates them with Star Ratings. Part of the rating comes from HEDIS quality measures, such as whether diabetic members got an HbA1c test or members got colorectal screening. When members miss these tests, Star scores drop, which affects CMS bonus payments. My team runs outreach campaigns to close those care gaps through SMS, vendor-mailed home test kits and other channels. I built the data layer that tracks who we contacted, how, when, and who opted out."
+
+2. Who used your data? "The Central Quality Reporting and Performance Analytics teams, the campaign orchestration teams, and downstream reporting. [Name actual consumers, e.g., Stars leadership, vendor management.]"
+
+3. Why track SMS opt-outs? "There are two reasons: compliance and member experience. Under TCPA, texting someone who has opted out can cost 500 to 1,500 per message in statutory damages. So every opt-out from SMS Manager is stored in SMS_OPT_OUT, and future campaigns suppress those phone numbers. It also respects the member's choice and keeps complaints down."
+
+4. What is member abrasion and how did your work reduce it? "Abrasion means contacting a member too often or through overlapping channels, which annoys them and can hurt satisfaction scores. The vendor kit view shows which members already got a kit for a measure and when. The other outreach channels use it to suppress duplicate contact, so we don't call someone about a colorectal screening the week their FIT kit arrives."
+
+5. What are CDCA1C, COL and KED? "They're HEDIS measures. CDCA1C is HbA1c testing for diabetic members. COL is colorectal cancer screening. KED is kidney health evaluation for members with diabetes. All three can be done with at-home kits, which is why they're in the vendor kit program."
+
+6. How do you measure success? "Kits requested versus shipped, vendor turnaround time (request date to ship date), how often vendor dates are bad (the mismatch flag), and ultimately gap-closure rates. For SMS, it's opt-out compliance: zero messages sent to opted-out numbers. [Add real numbers if you have them.]"
+
+7. How did you work with stakeholders? "I got requirements from the business team, like which measures, which vendors and the campaign years. I documented every column with comments so business users could understand the data. Then I validated row counts per file with them during UAT."
+
+8. What would happen if this data was wrong? "For SMS, we could text an opted-out member, which is a TCPA violation. For kits, we could send duplicate outreach or misreport vendor performance. That's why I built in data-quality checks and the ability to back out a bad load."
+
+Part 2: Technical questions on SMS_OPT_OUT
+9. Walk me through the table design. "It has a surrogate primary key from a Snowflake sequence, plus the business keys: GMPI_ID, PHONE_ID, TEMPLATE_ID and PROGRAM_ID. There are member attributes, opt-out details (status, source, opt-out start date), file lineage (file name and creation date) and four audit columns. NOT NULL constraints enforce the required fields, and every column has a comment."
+
+10. Why a sequence instead of IDENTITY/AUTOINCREMENT? "A sequence is a separate object, so I control it independently. I can reset it, reuse it, or restart it at a specific value. When I removed a bad load, I recreated the sequence starting at 268 so the IDs continued cleanly. I used ORDER so the values increase in insert order."
+
+11. Snowflake doesn't enforce primary keys, so why define one? "Right, Snowflake enforces only NOT NULL. PK, FK and UNIQUE are informational. I still define the PK for documentation, for BI tools and data modeling tools, and to make the intent clear. Uniqueness actually comes from the sequence, and I'd check for duplicates with a GROUP BY ... HAVING COUNT(*) > 1."
+
+12. Why were the audit timestamps converted to America/Chicago? "The business operates on Central time, and CURRENT_TIMESTAMP depends on the session time zone. Converting explicitly to Central and storing the value as TIMESTAMP_NTZ gives the same result no matter which user or service inserts the row."
+
+13. How do you load the data? "A Python process calls the Optum SMS Manager REST API, converts the JSON response into a CSV and loads it into Snowflake. Each row carries FILE_NAME and FILE_CREATION_DATE for lineage. [Confirm: COPY INTO from a stage, Alteryx, or Python connector?]"
+
+14. How do you validate a load? "I run COUNT(*) grouped by file name, file creation date and user story, and compare the result with the source record count. I also spot-check specific members by GMPI_ID."
+
+15. What if a bad file gets loaded? "Every row is tagged with its file creation date, so I delete only that load: DELETE ... WHERE FILE_CREATION_DATE = 'date'. Then I reset the sequence to continue from the last good ID and reload. Snowflake Time Travel is also available as a safety net to query or restore the earlier data."
+
+16. How do you make schema changes safely? "I use rerunnable DDL: ALTER TABLE IF EXISTS ... ADD COLUMN IF NOT EXISTS ... COMMENT '...'. It doesn't fail if the table is missing or the column already exists, so the same script works in dev, test and prod. Before adding REPORT_MONTH, I checked INFORMATION_SCHEMA.COLUMNS. The other tables defined it as DATE, so I used DATE instead of VARCHAR to stay consistent."
+
+17. Why DATE instead of VARCHAR for REPORT_MONTH? "DATE enforces valid values, sorts and filters correctly, supports date functions like DATE_TRUNC, and joins cleanly with the other tables that use DATE. A VARCHAR would allow values like '2026-13' or 'June'."
+
+18. What happens to existing rows when you add a column? "They get NULL, or the default value if one is set. In Snowflake, adding a column is a metadata-only change, so it's fast even on large tables."
+
+Part 3: Technical questions on the vendor kit view
+19. Explain what this view does. "It starts from CAMPAIGN_TARGET, filtered to vendor kit campaigns for LGC and LabCorp from 2025 onward. It LEFT JOINs to a CTE that combines both vendors' response files, so I get one row per targeted member showing request date, ship date and a data-quality flag."
+
+20. Why LEFT JOIN and not INNER JOIN? "Every targeted member has to show up, including those the vendor hasn't shipped yet. An INNER JOIN would drop them, and those unshipped members are exactly what the business needs to track."
+
+21. Why UNION ALL instead of UNION? "The two vendor feeds have different column names (DATE_DISPATCH vs SHIP_DATE), so I aliased them to the same shape. UNION ALL skips the extra de-duplication sort, which makes it faster. The duplicates are already handled with DISTINCT inside each branch."
+
+22. Explain the window function. "MAX(CASE WHEN date IS NOT NULL THEN 1 ELSE 0 END) OVER (PARTITION BY year, member, measure, tracking_id) tells me whether any row for that member and kit has a ship date. Then I keep rows that have a date, or rows where no date exists at all. That removes the extra null rows vendors send alongside a dated row, without losing members who haven't shipped yet."
+
+23. Why not just filter WHERE date IS NOT NULL? "That would drop members who haven't shipped, and they'd disappear from the result. The window flag keeps one null row for them."
+
+24. How did you handle inconsistent date formats? "Vendors sent dates in at least 6 formats, like YYYY-MM-DD, MM/DD/YYYY, and versions with and without time. I used COALESCE over TRY_TO_DATE with each pattern. TRY_TO_DATE returns NULL instead of erroring, so the first format that matches wins."
+
+25. What's the difference between TO_DATE and TRY_TO_DATE? "TO_DATE fails the whole query on a bad value. TRY_TO_DATE returns NULL, so one bad row doesn't break the view."
+
+26. How do you catch dates that don't match any format? "With the KIT_SENT_DATE_MISMATCH flag: IFF(raw IS NOT NULL AND cleansed IS NULL, 1, 0). It marks values the vendor sent that we couldn't parse, so they can be investigated and reported back to the vendor instead of quietly becoming nulls. I keep the raw and cleansed columns side by side for auditing."
+
+27. Why join on five columns? "A member can have several kits across measures, vendors, years and tracking IDs. Joining on only GMPI_ID would multiply rows, a fan-out. The composite key makes each target match its own vendor response."
+
+28. Why use UPPER() in the filters? "The source values aren't consistently cased, so UPPER makes the match case-insensitive. On huge tables, wrapping a column in a function can reduce partition pruning. A better long-term fix is to standardize the casing when the data is loaded."
+
+29. What is a secure view and why use it? "It hides the view definition and the underlying tables from consumers. It also turns off optimizer shortcuts that could leak data through clever filters. This view exposes PHI to downstream users through the ACCESS schema, so a secure view was the right choice. The trade-off is slightly slower performance."
+
+30. How would you improve this view's performance? "I'd filter early, which it already does by year and measure inside the subqueries. If it gets heavy, I'd make it a dynamic table or materialized table refreshed on a schedule, and standardize the casing upstream so UPPER() isn't needed. I'd also check the query profile for spilling or poor pruning, and consider clustering the raw tables on CAMPAIGN_YEAR if they're large."
+
+31. How would you test this view? "I'd reconcile row counts so the view equals the filtered CAMPAIGN_TARGET count, which proves the LEFT JOIN doesn't fan out. Then I'd check for duplicates on the composite key, review the rows where mismatch = 1, and spot-check members against the raw vendor files."
+
+Part 4: General and behavioral questions
+32. How do you handle PHI? "I expose PHI only through secure views in controlled schemas, use role-based access with the least privilege needed, and document every column. I query PHI in dev only as my role allows, and I don't take it out of Snowflake."
+
+33. Tell me about a mistake and how you fixed it. Example from this work: "A file load for one date had issues. I found it with my per-file count check, deleted only that file's rows using the file creation date, reset the sequence so the IDs stayed continuous, and reloaded. Since then I always validate counts per file before signing off."
+
+34. How do you use AI tools? "I use Snowflake Cortex Code to look up metadata quickly, for example finding every table with a REPORT_MONTH column through INFORMATION_SCHEMA. I also use it to review DDL and check data-type consistency. I still verify the output myself before running anything."
+
+35. How do you document your work? "I add comments at both the table and column level directly in Snowflake, so the documentation lives with the data and shows up in the catalog. You can see it in the SMS_OPT_OUT and vendor kit view DDL."
+
+Before the interview
+Fill in the [bracketed] items with the real facts. Interviewers will ask follow-ups, so don't guess.
+Confirm which company LGC is with your team.
+Fix the swapped comments on KIT_SENT_DATE_RAW and KIT_SENT_DATE_CLEANSED in VENDOR_KIT.sql. An interviewer might ask you to walk through the code.
+Practice #1, #19, #22 and #24 out loud. Those are the most likely deep-dive questions.
+
+
+USE DATABASE ASQN_DEV_ORCHESTRATION_DB;
+USE SCHEMA DBO;
+
+-- 1) SEQUENCE (for SMS_OPT_OUT_ID)
+CREATE OR REPLACE SEQUENCE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_SEQ
+  START WITH 1 INCREMENT BY 1 ORDER
+  COMMENT = 'Sequence used to generate unique identifiers for SMS_OPT_OUT.SMS_OPT_OUT_ID';
+
+-- 2) TABLE: SMS_OPT_OUT
+CREATE OR REPLACE TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT (
+  SMS_OPT_OUT_ID NUMBER(38,0) NOT NULL
+    DEFAULT ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_SEQ.NEXTVAL
+    COMMENT 'System-generated unique identifier for each SMS opt-out record, populated using a Snowflake sequence',
+  GMPI_ID NUMBER(38,0) NOT NULL COMMENT 'GMPI identifier of the member',
+  MBI VARCHAR(20) COMMENT 'Member Beneficiary Identifier of the member',
+  PHONE_ID NUMBER(38,0) NOT NULL COMMENT 'Unique identifier assigned by the SMS Manager system to represent a specific phone number associated with a member',
+  TEMPLATE_ID NUMBER(38,0) NOT NULL COMMENT 'Business-defined Identifier represent the SMS Message Template approved and provided by the business team for campaign communications. Template id changes for every month run.',
+  PROGRAM_ID NUMBER(38,0) NOT NULL COMMENT 'Business-defined identifier representing an SMS program for which the phone is subscribed, which may include one or more associated SMS message templates',
+  PROGRAM_NAME VARCHAR(255) NOT NULL COMMENT 'Name of the campaign program',
+  MEMBER_LAST_NAME VARCHAR(60) NOT NULL COMMENT 'Last name of the member',
+  MEMBER_FIRST_NAME VARCHAR(50) NOT NULL COMMENT 'First name of the member',
+  MEMBER_BIRTH_DATE DATE COMMENT 'Date of birth of the member',
+  MEMBER_PHONE VARCHAR(15) NOT NULL COMMENT 'Mobile phone number of the member',
+  STATUS VARCHAR(75) NOT NULL COMMENT 'Subscription status of the phone number',
+  SOURCE VARCHAR(75) NOT NULL COMMENT 'Source through which the unsubscribe was triggered',
+  OPT_OUT_START_DATE TIMESTAMP_NTZ(7) NOT NULL COMMENT 'Timestamp when the phone number was unsubscribed',
+  PHONE_CREATED_DATE TIMESTAMP_NTZ(7) NOT NULL COMMENT 'Timestamp when the phone number was set up for the member in SMS Manager',
+  PHONE_UPDATED_DATE TIMESTAMP_NTZ(7) NOT NULL COMMENT 'Timestamp when a new member phone status is received in SMS Manager; in this dataset it will always match OPT_OUT_START_DATE',
+  CONTRACT_ID VARCHAR(50) COMMENT 'Unique identifier assigned to a specific contract',
+  CONTRACT_PBP VARCHAR(50) COMMENT 'Benefit plan or plan code specifying what benefits are included under the contract',
+  MBR_ELIG_INSURANCE_COMPANY VARCHAR(50) COMMENT 'Member insurance company',
+  END_DATE DATE COMMENT 'End date of the unsubscribe record (reserved for future use)',
+  FILE_NAME VARCHAR(250) NOT NULL COMMENT 'Name of the CSV file generated from the API JSON response',
+  FILE_CREATION_DATE DATE NOT NULL COMMENT 'Creation date of the source file',
+  USER_STORY VARCHAR(25) COMMENT 'User story or work item associated with data ingestion or enhancement',
+  INSERT_DATE TIMESTAMP_NTZ(7) NOT NULL
+    DEFAULT CAST(CONVERT_TIMEZONE('America/Chicago', CAST(CURRENT_TIMESTAMP() AS TIMESTAMP_TZ(9))) AS TIMESTAMP_NTZ(7))
+    COMMENT 'Timestamp when the row was first inserted into the table',
+  INSERT_USER VARCHAR(75) NOT NULL DEFAULT CURRENT_USER() COMMENT 'User or system that inserted the record',
+  UPDATE_DATE TIMESTAMP_NTZ(7) NOT NULL
+    DEFAULT CAST(CONVERT_TIMEZONE('America/Chicago', CAST(CURRENT_TIMESTAMP() AS TIMESTAMP_TZ(9))) AS TIMESTAMP_NTZ(7))
+    COMMENT 'Timestamp when the row was last updated',
+  UPDATE_USER VARCHAR(75) NOT NULL DEFAULT CURRENT_USER() COMMENT 'User or system that last updated the record',
+  CONSTRAINT PK_SMS_OPT_OUT_PRIMARYKEY PRIMARY KEY (SMS_OPT_OUT_ID)
+)
+COMMENT = 'The Wellmed Central Quality Reporting team sources member consent data related to receiving SMS text messages for UHC membership campaign outreach. Members who choose not to receive SMS messages may opt out at any time. All SMS opt-out (unsubscribe) events are captured and stored in the SMS_OPT_OUT table.';
+
+COMMENT ON COLUMN SMS_OPT_OUT.SMS_OPT_OUT_ID
+  IS 'Primary key generated using SMS_OPT_OUT_SEQ sequence';
+
+-- Row counts per file / load
+SELECT COUNT(*), FILE_NAME, FILE_CREATION_DATE, USER_STORY
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+GROUP BY FILE_NAME, FILE_CREATION_DATE, USER_STORY
+ORDER BY FILE_CREATION_DATE;
+
+-- Inspect a specific load
+SELECT * FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+WHERE FILE_CREATION_DATE = '2026-04-29';
+
+-- Spot-check a member
+SELECT * FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+WHERE GMPI_ID = 'xxxxxxxxxx';
+
+DELETE FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+WHERE FILE_CREATION_DATE = '2026-06-05';
+
+CREATE OR REPLACE SEQUENCE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_SEQ
+  START WITH 268 INCREMENT BY 1 ORDER;
+
+-- Re-point the column default to the recreated sequence
+ALTER TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+  ALTER COLUMN SMS_OPT_OUT_ID SET DEFAULT ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_SEQ.NEXTVAL;
+
+-- Check how REPORT_MONTH is defined elsewhere in the schema
+SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COMMENT
+FROM ASQN_DEV_ORCHESTRATION_DB.INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'DBO'
+  AND COLUMN_NAME = 'REPORT_MONTH'
+ORDER BY TABLE_NAME;
+
+-- Add the column with its comment (rerunnable)
+ALTER TABLE IF EXISTS ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+  ADD COLUMN IF NOT EXISTS REPORT_MONTH DATE
+  COMMENT 'The calendar month and year for which the report data applies';
+
+-- Rollback if needed
+-- ALTER TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT DROP COLUMN REPORT_MONTH;
+
+CREATE OR REPLACE S VIEW ASQN_DEV_VENDOR_DB.ACCESS.VW_WM_VENDOR_KIT(
+  GMPI_ID COMMENT 'WellMed unique member identifier',
+  MEMBER_MBI COMMENT 'Member Beneficiary Identifier issued by CMS to identify Medicare beneficiaries',
+  MBR_ELIG_INSURANCE_COMPANY_ID COMMENT 'Member insurance card number',
+  MEMBER_LAST_NAME COMMENT 'Last name of the member enrolled in the health plan',
+  MEMBER_FIRST_NAME COMMENT 'First name of the member enrolled in the health plan',
+  VENDOR COMMENT 'Internal or third-party vendor conducting the outreach',
+  MEASURE COMMENT 'Measure(s) addressed by the outreach',
+  KIT_TYPE COMMENT 'The kit type sent to the member',
+  VENDOR_REQUEST_DATE COMMENT 'The date the request is sent to the vendor to take action',
+  KIT_SENT_DATE_RAW COMMENT 'The raw VARCHAR value, as-is from the source',
+  KIT_SENT_DATE_CLEANSED COMMENT 'Parsed to DATE using COALESCE(TRY_TO_DATE(...)) across 6 format patterns: YYYY-MM-DD, YYYY-MM-DD HH24:MI:SS, YYYY-MM-DD HH24:MI, MM/DD/YYYY, MM/DD/YYYY HH24:MI:SS, MM/DD/YYYY HH24:MI',
+  KIT_SENT_DATE_MISMATCH COMMENT 'Flag (1 or 0) - set to 1 when KIT_SENT_DATE_RAW IS NOT NULL but KIT_SENT_DATE_CLEANSED IS NULL (i.e., the raw value couldn''t be parsed by any of the 6 formats)',
+  CAMPAIGN_YEAR COMMENT 'Calendar year of the outreach',
+  TRACKING_ID COMMENT 'Tracking ID sent to third party vendors for the outreach'
+) COMMENT = 'This view provides data of South Region Vendor Kit Campaigns. It provides member level detail showing the type of kit that the member was sent, the date the kit was sent to the vendor to take action and, as results are provided from the vendor, dates that the vendor sent the kit out to the member. The WellMed Central Quality Performance Analytics team manages campaign orchestration through sourcing and storing campaign data for reporting and suppression purposes, to reduce member abrasion, follow enterprise minimum use requirements, and maintain a historical record of member outreach.'
+AS
+WITH KIT_SENT AS (
+    -- LGC vendor responses
+    SELECT DISTINCT
+        GMPI_ID,
+        MEASURE,
+        DATE_DISPATCH AS KIT_SENT_DATE_RAW,
+        COALESCE(
+            TRY_TO_DATE(DATE_DISPATCH, 'YYYY-MM-DD'),
+            TRY_TO_DATE(DATE_DISPATCH, 'YYYY-MM-DD HH24:MI:SS'),
+            TRY_TO_DATE(DATE_DISPATCH, 'YYYY-MM-DD HH24:MI'),
+            TRY_TO_DATE(DATE_DISPATCH, 'MM/DD/YYYY'),
+            TRY_TO_DATE(DATE_DISPATCH, 'MM/DD/YYYY HH24:MI:SS'),
+            TRY_TO_DATE(DATE_DISPATCH, 'MM/DD/YYYY HH24:MI')) AS KIT_SENT_DATE_CLEANSED,
+        IFF(KIT_SENT_DATE_RAW IS NOT NULL AND KIT_SENT_DATE_CLEANSED IS NULL, 1, 0) AS KIT_SENT_DATE_MISMATCH,
+        VENDOR_NAME,
+        TRACKING_ID,
+        CAMPAIGN_YEAR
+    FROM (
+        SELECT DISTINCT
+            GMPI_ID, MEASURE, DATE_DISPATCH, VENDOR_NAME, TRACKING_ID, CAMPAIGN_YEAR,
+            MAX(CASE WHEN DATE_DISPATCH IS NOT NULL THEN 1 ELSE 0 END)
+                OVER (PARTITION BY CAMPAIGN_YEAR, GMPI_ID, MEASURE, TRACKING_ID) AS HAS_DISPATCH
+        FROM ASQN_DEV_VENDOR_DB.DBO.VENDOR_RAW_RESPONSE_LGC
+        WHERE CAMPAIGN_YEAR >= 2025
+          AND MEASURE IN ('CDCA1C', 'COL', 'KED')
+    )
+    WHERE (DATE_DISPATCH IS NOT NULL OR HAS_DISPATCH = 0)
+
+    UNION ALL
+
+    -- LabCorp vendor responses
+    SELECT DISTINCT
+        GMPI_ID,
+        MEASURE,
+        SHIP_DATE AS KIT_SENT_DATE_RAW,
+        COALESCE(
+            TRY_TO_DATE(SHIP_DATE, 'YYYY-MM-DD'),
+            TRY_TO_DATE(SHIP_DATE, 'YYYY-MM-DD HH24:MI:SS'),
+            TRY_TO_DATE(SHIP_DATE, 'YYYY-MM-DD HH24:MI'),
+            TRY_TO_DATE(SHIP_DATE, 'MM/DD/YYYY'),
+            TRY_TO_DATE(SHIP_DATE, 'MM/DD/YYYY HH24:MI:SS'),
+            TRY_TO_DATE(SHIP_DATE, 'MM/DD/YYYY HH24:MI')) AS KIT_SENT_DATE_CLEANSED,
+        IFF(KIT_SENT_DATE_RAW IS NOT NULL AND KIT_SENT_DATE_CLEANSED IS NULL, 1, 0) AS KIT_SENT_DATE_MISMATCH,
+        VENDOR_NAME,
+        TRACKING_ID,
+        CAMPAIGN_YEAR
+    FROM (
+        SELECT DISTINCT
+            GMPI_ID, MEASURE, SHIP_DATE, VENDOR_NAME, TRACKING_ID, CAMPAIGN_YEAR,
+            MAX(CASE WHEN SHIP_DATE IS NOT NULL THEN 1 ELSE 0 END)
+                OVER (PARTITION BY CAMPAIGN_YEAR, GMPI_ID, MEASURE, TRACKING_ID) AS HAS_SHIP
+        FROM ASQN_DEV_VENDOR_DB.DBO.VENDOR_RAW_RESPONSE_LABCORP
+        WHERE CAMPAIGN_YEAR >= 2025
+          AND MEASURE IN ('CDCA1C', 'COL', 'KED')
+    )
+    WHERE (SHIP_DATE IS NOT NULL OR HAS_SHIP = 0)
+)
+SELECT
+    CT.GMPI_ID,
+    CT.MEMBER_MBI,
+    CT.MBR_ELIG_INSURANCE_COMPANY_ID,
+    CT.MEMBER_LAST_NAME,
+    CT.MEMBER_FIRST_NAME,
+    CT.VENDOR,
+    CT.MEASURE,
+    CT.KIT_TYPE,
+    CT.CAMPAIGN_START_DATE AS VENDOR_REQUEST_DATE,
+    V.KIT_SENT_DATE_RAW,
+    V.KIT_SENT_DATE_CLEANSED,
+    V.KIT_SENT_DATE_MISMATCH,
+    CT.CAMPAIGN_YEAR,
+    CT.TRACKING_ID
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.CAMPAIGN_TARGET CT
+LEFT JOIN KIT_SENT V
+  ON  V.GMPI_ID      = CT.GMPI_ID
+  AND V.TRACKING_ID  = CT.TRACKING_ID
+  AND V.CAMPAIGN_YEAR = CT.CAMPAIGN_YEAR
+  AND V.MEASURE      = CT.MEASURE
+  AND V.VENDOR_NAME  = CT.VENDOR
+WHERE CT.CAMPAIGN_YEAR >= 2025
+  AND UPPER(CT.BUSINESS_UNIT) = 'VENDOR'
+  AND UPPER(CT.OUTREACH_MODE) = 'KIT'
+  AND UPPER(CT.VENDOR) IN ('LGC', 'LABCORP');
+
+
+What this file is
+It's a secure view, ASQN_DEV_VENDOR_DB.ACCESS.VW_WM_VENDOR_KIT, for South Region vendor kit campaigns (at-home test kits for HEDIS/Stars measures: CDCA1C for diabetes A1c, COL for colorectal screening, KED for kidney evaluation). It joins campaign targets to the results that two vendors (LGC and LabCorp) send back, so the business can see which members were sent a kit and when.
+
+SQL commands and techniques used
+Technique	Where in the file	How to explain it
+CREATE OR REPLACE SECURE VIEW	line 1	A secure view hides the view definition and blocks optimizer-based data leakage. It's PHI governance in practice.
+Column-level COMMENTs and a view COMMENT	lines 2–16	Data documentation and catalog metadata, so the data is discoverable and governed.
+CTE (WITH KIT_SENT AS)	line 18	Breaks complex logic into readable, modular steps.
+UNION ALL	line 45	Combines two vendor feeds that use different column names (DATE_DISPATCH vs SHIP_DATE) into one standard schema.
+COALESCE with 6 TRY_TO_DATE formats	lines 23–29, 51–57	Cleans messy VARCHAR dates from vendor files without failing the query. TRY_ returns NULL instead of an error.
+IFF(...) mismatch flag	lines 30, 58	An automated data quality check: it flags rows where a raw date exists but couldn't be parsed.
+Window function MAX(CASE...) OVER (PARTITION BY ...)	lines 37–38, 65–66	Removes duplicates per member/measure/tracking ID. It keeps rows with a dispatch date, but keeps a row with no date only when that member has no dated row at all.
+Lateral column alias reuse	line 30	Snowflake lets you refer to KIT_SENT_DATE_CLEANSED in the same SELECT where it's defined.
+SELECT DISTINCT	throughout	Removes duplicates in the vendor raw-response data.
+LEFT JOIN on 5 keys	lines 90–95	Keeps every targeted member, even if the vendor hasn't responded yet. A composite key gives correct matches.
+UPPER() in filters	lines 98–100	Filters that ignore upper/lower case, to guard against inconsistent source values.
+IN, >= filters	throughout	Filters early (campaign year 2025 and later, specific measures) to reduce how much data is scanned. That's performance tuning.
+Three-part names across databases	lines 39, 67, 89	Joins data across databases (VENDOR_DB and ORCHESTRATION_DB) and schemas (RAW/DBO vs ACCESS layer).
+From earlier in this chat
+SMS_OPT_OUT table (ASQN_DEV_ORCHESTRATION_DB.DBO): the SMS opt-out (unsubscribe) table behind your SMS campaign / Optum SMS Manager work. It has fields like PHONE_ID, PROGRAM_ID, TEMPLATE_ID and REPORT_MONTH.
+Schema design and DDL: you wanted REPORT_MONTH placed before GMPI_ID. That brought up CREATE TABLE AS SELECT, ALTER TABLE ... SWAP WITH (keeps grants) and the view-based approach. This is good material for an interview question like "how do you change a schema safely in production?"
+Resume skills this work backs up
+Snowflake SQL pipelines with automated data quality checks: the date-parse mismatch flag and the dedup logic.
+Schema administration and RBAC: secure views in an ACCESS schema, separate from DBO/raw tables, documented with comments.
+PHI governance: secure views over member PHI (MBI, names, insurance ID).
+Data modeling, mapping and schema design: two vendor feeds mapped into one standard output.
+Healthcare domain: Medicare Advantage, CMS Stars/HEDIS measures, member outreach, suppression to reduce member abrasion.
+Query performance tuning: early filtering and window functions instead of self-joins.
+SMS campaign program: the SMS_OPT_OUT table work.
+Snowflake Cortex Code: you're using it right now.
+Sample interview answer (STAR format)
+"Our quality team needed one view of which members got at-home test kits from two lab vendors. Each vendor sent different column names and inconsistent date formats. I built a secure Snowflake view that standardizes both feeds with a UNION ALL CTE, parses six date formats using COALESCE and TRY_TO_DATE, and flags any value that won't parse as a data quality check. I used window functions to deduplicate vendor responses, and a LEFT JOIN on campaign targets so members with no vendor response yet still show up. That supports both reporting and outreach suppression, and the secure view protects PHI."
+
+Two things to fix before you demo this
+The comments on lines 11–12 are swapped. The comment on KIT_SENT_DATE_RAW describes the parsing logic, and the comment on KIT_SENT_DATE_CLEANSED says "raw VARCHAR value." They should be switched.
+The SELECT DISTINCT on lines 35 and 63 is redundant, because the outer query already uses DISTINCT. Removing it is an easy "optimization I'd make" talking point.
+I only saw this one file and this chat. The other resume items (Alteryx, Python API work, Databricks, MongoDB) aren't visible here, so I can't confirm details on those.
