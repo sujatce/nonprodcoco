@@ -1,0 +1,258 @@
+I'll check the Snowflake docs on how grants behave with SWAP WITH before writing the code.
+
+cortex search docs "ALTER TABLE SWAP WITH access control privileges grants" 2>&1 | head -c 3000; echo; cortex search docs "CREATE TABLE COPY GRANTS AS SELECT" 2>&1 | head -c 2000
+
+I checked the docs, and one thing from my earlier answer needs correcting. I said SWAP WITH keeps the grants on the original table name, but I couldn't confirm that in the Snowflake docs. What the docs do confirm is that CREATE OR REPLACE TABLE ... COPY GRANTS keeps the existing grants. A plain CTAS (CREATE TABLE ... AS SELECT) also drops column comments, the table comment and column defaults. That matters here because SMS_OPT_OUT_ID is filled from the sequence SMS_OPT_OUT_SEQ. So the version below is the production-safe one.
+
+What you worked on in this chat
+Table: ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT, which stores SMS unsubscribe (opt-out) events from Optum SMS Manager. It has 28 columns and 344 rows.
+Task: move REPORT_MONTH, which was added last (position 28), to sit just before GMPI_ID.
+Key fact: Snowflake has no command to reorder columns. You have to rebuild the table or put a view on top of it.
+-- 0. Look first: capture the current DDL (defaults, comments, sequence) and the current grants
+SELECT GET_DDL('TABLE', 'ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT');
+SHOW GRANTS ON TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;
+SELECT COUNT(*) FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;   -- baseline: 344
+
+-- 1. Backup (zero-copy clone: instant, no extra storage until the data changes)
+CREATE TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_BKP
+  CLONE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;
+
+-- 2. Rebuild in the new column order and keep the existing grants
+CREATE OR REPLACE TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT COPY GRANTS AS
+SELECT
+    TEMPLATE_ID, PROGRAM_ID, PHONE_UPDATED_DATE, PHONE_ID, CONTRACT_PBP,
+    PHONE_CREATED_DATE, USER_STORY, END_DATE, FILE_NAME, INSERT_DATE,
+    SMS_OPT_OUT_ID, SOURCE, CONTRACT_ID, OPT_OUT_START_DATE, MBI,
+    UPDATE_USER, INSERT_USER, STATUS, UPDATE_DATE, MEMBER_PHONE,
+    FILE_CREATION_DATE,
+    REPORT_MONTH,            -- moved here
+    GMPI_ID,
+    PROGRAM_NAME, MEMBER_BIRTH_DATE, MBR_ELIG_INSURANCE_COMPANY,
+    MEMBER_FIRST_NAME, MEMBER_LAST_NAME
+FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_BKP;
+
+-- 3. Put back what CTAS drops (use the GET_DDL output from step 0)
+ALTER TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT
+  ALTER COLUMN SMS_OPT_OUT_ID SET DEFAULT ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_SEQ.NEXTVAL;
+COMMENT ON TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT IS '<original table comment>';
+-- plus ALTER TABLE ... ALTER COLUMN <col> COMMENT '<...>' for each column comment
+
+-- 4. Validate: same rows, nothing lost, new order
+SELECT COUNT(*) FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;   -- must equal 344
+SELECT * FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_BKP
+MINUS
+SELECT * EXCLUDE () FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;  -- compare with an explicit column list in BKP order; expect 0 rows
+SELECT COLUMN_NAME, ORDINAL_POSITION
+FROM ASQN_DEV_ORCHESTRATION_DB.INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'DBO' AND TABLE_NAME = 'SMS_OPT_OUT'
+ORDER BY ORDINAL_POSITION;
+SHOW GRANTS ON TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT;   -- compare with step 0
+
+-- 5. Drop the backup after sign-off
+DROP TABLE ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT_BKP;
+
+For the MINUS check, write out both sides with the same explicit column list. MINUS compares columns by position, not by name.
+
+If the data is never re-created and only the display order matters, the simpler option is a view in the ACCESS schema (like your VW_WM_VENDOR_KIT) that lists the columns in the order you want.
+
+Resume points this backs up
+Administering Snowflake schemas and RBAC (COPY GRANTS, SHOW GRANTS)
+Data migration with zero data loss (clone backup, row counts, MINUS check)
+Data modeling and schema design
+Data quality checks
+PHI governance (MBI, birth date and phone are PHI, so grants must not change)
+SMS/Text Campaign program and Optum SMS Manager
+Snowflake Cortex Code
+Likely business questions
+1. What is this table and why does it matter? It records every member who unsubscribed from SMS outreach. Before each campaign we suppress these members, which keeps us TCPA compliant (500–1,500 exposure per violation) and reduces member abrasion.
+
+2. Why did you need REPORT_MONTH, and why move it? REPORT_MONTH supports monthly opt-out reporting and trends. It was added at the end of the table, so I moved it next to the member identifiers. That way analysts and downstream extracts read the table in a logical order and the layout matches the reporting spec.
+
+3. How did you make sure the business wasn't affected? I did it in DEV first and took a backup clone. I checked row counts and grants before and after, so suppression jobs and reports kept running and the users with access kept the same access.
+
+4. How do you explain a "no native reorder" limitation to stakeholders? I tell them plainly that it isn't a one-line change, give them the options (a view with no risk, or a rebuild with a backup), and recommend one based on risk.
+
+Likely technical questions
+1. Can you reorder columns in Snowflake? No. ALTER TABLE ADD COLUMN always adds the column at the end. You rebuild the table with CTAS in the new order or expose the order through a view.
+
+2. What do you lose with CREATE OR REPLACE TABLE ... AS SELECT? You lose grants unless you add COPY GRANTS. You also lose column defaults (such as the sequence default), comments, and clustering keys. Time Travel history then belongs to the old, dropped version. That's why I captured GET_DDL first.
+
+3. What does COPY GRANTS do? It copies privileges from the table being replaced onto the new table. It only works together with OR REPLACE.
+
+4. Why use a clone as a backup? Zero-copy cloning only copies metadata, so it's instant and costs no extra storage until the data changes. You can restore from it immediately.
+
+5. How did you validate there was zero data loss? Row counts before and after, a MINUS comparison in both directions using explicit column lists, checking INFORMATION_SCHEMA.COLUMNS for the new order, and comparing SHOW GRANTS before and after.
+
+6. What if something goes wrong? I'd restore from the _BKP clone, or use Time Travel: UNDROP TABLE, or CLONE ... AT(OFFSET => -3600).
+
+7. Why not just use a view? A view carries no risk and needs no rebuild, so it's ideal when only the presentation order matters. I'd rebuild the table only when tools or extracts depend on the physical column order, for example SELECT * exports or positional file loads.
+
+8. Does column order affect performance? No. Snowflake stores data by column in micro-partitions, so column order has no effect on how queries run. This change is about usability and contracts with downstream consumers.
+
+9. How would you handle dependent views, tasks or pipelines? Find them first with ACCOUNT_USAGE.OBJECT_DEPENDENCIES, then avoid SELECT * in downstream code and test in DEV before promoting the change.
+
+10. How does a sequence-based primary key behave after the rebuild? Existing IDs are copied as they are. I re-attach the SMS_OPT_OUT_SEQ.NEXTVAL default so new inserts keep numbering from the same sequence with no duplicates.
+
+How to tell it (STAR)
+"Our SMS opt-out table feeds TCPA suppression for text campaigns. When we added REPORT_MONTH for monthly reporting, it landed at the end, and the business wanted it next to the member identifiers. Snowflake can't reorder columns, so I captured the DDL and grants, took a zero-copy clone backup, and rebuilt the table with CREATE OR REPLACE ... COPY GRANTS in the new order. Then I re-applied the sequence default and comments. I confirmed zero data loss with row counts and a MINUS check, and confirmed access was unchanged with SHOW GRANTS. Suppression kept working throughout."
+
+Be ready to say you did this in DEV and that you used Cortex Code to check the approach. Only claim the steps you actually ran.
+
+waht is TCPA Suppression for text campaings
+
+Thinking complete
+TCPA suppression means taking certain members off a text (or call) campaign list before it's sent, so the campaign doesn't break the Telephone Consumer Protection Act. TCPA is a US federal law that controls automated calls and texts to consumers.
+
+Why it exists
+TCPA requires prior express consent before you send automated texts. The person can also revoke consent at any time, for example by replying STOP. Each text sent without valid consent can cost 500, or up to 1,500 if the violation is willful. Multiplied across thousands of members, one bad send can become a very large liability.
+
+What "suppression" means in practice
+Before a campaign goes out, you remove anyone who must not get the text:
+
+Suppression source	Example from your work
+Members who opted out or unsubscribed	SMS_OPT_OUT table: STOP replies captured from Optum SMS Manager
+Members who never opted in	Check against the SMS_OPT_IN consent records
+Reassigned or invalid numbers	Gryphon RND (Reassigned Numbers Database) scrub
+Known TCPA litigators	Litigator scrubbing (people who are known to sue over TCPA)
+Internal Do-Not-Contact / preference lists	e.g. the VW_WM_TCPA_STATUS_HIST member preference history
+Recently contacted members	Contact-frequency rules to reduce member abrasion
+Typical flow
+Build the target list. Members eligible for the campaign, such as care-gap outreach.
+Join it against the suppression sources. Anyone who matches is excluded. In SQL this is usually NOT EXISTS or a LEFT JOIN ... WHERE s.MEMBER_PHONE IS NULL on phone and member ID.
+Run pre-launch validations. Check counts, check for no opted-out numbers, and check for duplicates. This is what your award mentions: preventing erroneous messages to 1,000+ members.
+Send the cleaned list to the SMS platform.
+Capture new opt-outs as they come back and load them into SMS_OPT_OUT, so the next campaign suppresses them.
+Simple SQL example
+sql
+SELECT t.*
+FROM CAMPAIGN_TARGET t
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM ASQN_DEV_ORCHESTRATION_DB.DBO.SMS_OPT_OUT o
+    WHERE o.MEMBER_PHONE = t.MEMBER_PHONE
+      AND o.STATUS = 'UNSUBSCRIBED'   -- use the real status value
+);
+"Safe harbor"
+Your resume mentions TCPA safe-harbor compliance (Gryphon RND). Under FCC rules, a company that checks the Reassigned Numbers Database before contacting a number can get safe-harbor protection if that number turns out to have been reassigned to someone else. That's why the RND scrub is part of the suppression step.
+
+One-line interview answer
+"TCPA suppression is the pre-send step where we remove anyone without valid consent: opt-outs, reassigned numbers, litigators, and do-not-contact members. That keeps every text campaign compliant with federal law, which carries 500–1,500 in exposure per message. My SMS_OPT_OUT table was one of the suppression sources we checked before every launch."
+
+This is a general explanation, not legal advice, and FCC consent and revocation rules have changed recently. Your team's exact suppression rules (which status values count, how long an opt-out lasts) are set by your compliance group. Check those before you quote specifics in an interview.
+
+Under FCC rules, what is FCC
+
+The FCC is the Federal Communications Commission, an independent US government agency that regulates interstate and international communications by phone, text, radio, TV, wire, satellite and cable.
+
+How it connects to your work:
+
+Congress passed the TCPA (Telephone Consumer Protection Act, 1991), and the FCC writes and enforces the detailed rules for it. For example, the FCC defines what counts as consent, how a person can revoke consent, and when companies may call or text.
+The FCC set up the Reassigned Numbers Database (RND). Gryphon is a vendor your team uses to check numbers against it. A company that checks the RND before texting gets safe-harbor protection if a number turns out to have been given to someone new.
+In an interview, you could say:
+
+"The FCC is the federal agency that enforces the TCPA. Its rules define consent and opt-out requirements, and it runs the Reassigned Numbers Database we scrub against for safe-harbor protection."
+
+
+
+These questions cover everything in this chat: the SMS_OPT_OUT column reorder, the VW_WM_VENDOR_KIT view, TCPA suppression, and the FCC. Each answer is written so you can say it in your own words.
+
+Part 1: Business questions
+A. TCPA, SMS campaigns and compliance
+1. What is TCPA and why does your team care? TCPA is the Telephone Consumer Protection Act, a federal law the FCC enforces. It requires consent before sending automated texts and lets members revoke that consent at any time. Each violation costs 500, or up to 1,500 if willful, so one bad campaign to thousands of members is a big financial and reputational risk. My job was to make sure every SMS list was suppressed correctly before it went out.
+
+2. What does "suppression" mean in your work? Taking members off a campaign list before it's sent. That includes opt-outs from SMS_OPT_OUT, members without consent, reassigned numbers caught by the Gryphon RND scrub, known TCPA litigators, and do-not-contact preferences.
+
+3. How do you capture opt-outs? When a member replies STOP, Optum SMS Manager records it. We pull those events through the API and load them into the SMS_OPT_OUT table with the phone, member identifiers (GMPI_ID, MBI), program, template, opt-out date and status. Every future campaign is checked against that table.
+
+4. What is safe harbor? Under FCC rules, if we check the Reassigned Numbers Database before texting, and a number turns out to belong to someone new, we're protected from liability. That's why the RND scrub is a mandatory step.
+
+5. What business problem did your pre-launch validations solve? They catch errors before a send: opted-out members still on the list, duplicate members, or wrong counts. For one launch, the validations stopped erroneous messages to more than 1,000 members.
+
+6. What is member abrasion? Members getting annoyed by too much or unwanted outreach. It hurts satisfaction scores and CMS Star ratings. Suppression and contact-frequency rules reduce it.
+
+B. Vendor kit campaigns (VW_WM_VENDOR_KIT)
+7. What is the vendor kit campaign? We send at-home test kits through vendors (LGC and LabCorp) to members with open care gaps. The measures are diabetes A1c (CDCA1C), colorectal screening (COL) and kidney health evaluation (KED). Closing these gaps improves HEDIS/Stars quality scores.
+
+8. What business questions does your view answer? Which members were targeted, which kit they got, when we asked the vendor to send it, and whether and when the vendor actually shipped it. The quality team uses it for reporting, vendor performance tracking and suppression.
+
+9. Why do Stars measures matter? CMS Star ratings decide Medicare Advantage quality bonus payments and influence which plans members choose. Better gap closure means more revenue and better member health.
+
+C. The REPORT_MONTH change
+10. Why did REPORT_MONTH need to move? It was added for monthly opt-out reporting and ended up as the last column. The business wanted it next to the member identifiers so the table matched the reporting layout and extracts were easier to read.
+
+11. How did you make sure the change didn't break anything? I tested in DEV, took a backup first, kept the same grants, and checked that row counts and data matched exactly. Suppression jobs and reports weren't interrupted.
+
+12. How do you handle requests that sound simple but aren't? I explain the constraint plainly, here that Snowflake can't reorder columns directly, give the options with their risks, recommend one, and document what I did.
+
+Part 2: Technical questions
+A. Schema changes in Snowflake
+1. Can you reorder columns in Snowflake? No. ALTER TABLE ADD COLUMN always adds the column at the end. You rebuild the table in the new order or put a view on top.
+
+2. How did you rebuild it safely?
+
+Captured the DDL and grants (GET_DDL, SHOW GRANTS) and the row count.
+Took a zero-copy clone backup.
+Ran CREATE OR REPLACE TABLE ... COPY GRANTS AS SELECT with the columns in the new order.
+Re-applied the sequence default and the comments.
+Validated with counts, MINUS, INFORMATION_SCHEMA.COLUMNS and SHOW GRANTS.
+3. What does a CTAS lose? Grants (unless you add COPY GRANTS), column defaults such as the sequence for SMS_OPT_OUT_ID, comments and clustering keys.
+
+4. What is COPY GRANTS? It copies privileges from the table being replaced onto the new one. It only works together with OR REPLACE.
+
+5. What is zero-copy cloning? A clone that copies only metadata. It's instant and uses no extra storage until the data changes, which makes it ideal for backups before risky changes.
+
+6. How do you roll back? Restore from the clone, or use Time Travel: UNDROP TABLE, or CREATE TABLE ... CLONE ... AT(OFFSET => -3600).
+
+7. Does column order affect performance? No. Snowflake stores data by column in micro-partitions, so order has no effect on how queries run. It only matters for usability and for consumers that depend on position, such as SELECT * or positional file exports.
+
+8. View or rebuild: which would you choose? A view if only the display order matters, since it carries no risk. A rebuild if downstream tools depend on the physical order.
+
+9. How do you find what depends on a table before changing it? Query SNOWFLAKE.ACCOUNT_USAGE.OBJECT_DEPENDENCIES and check tasks and procedures that reference the table.
+
+B. SQL techniques in VW_WM_VENDOR_KIT
+10. Why a secure view? It hides the view definition and blocks optimizer-based data leakage. The view exposes PHI (MBI, names, insurance ID), and it sits in the ACCESS schema, separate from the raw DBO tables, so RBAC is enforced at that layer.
+
+11. How did you handle inconsistent date formats? COALESCE across six TRY_TO_DATE patterns. TRY_ returns NULL instead of failing, so one bad row never breaks the pipeline.
+
+12. How did you catch dates that wouldn't parse? With a data quality flag: IFF(raw IS NOT NULL AND cleansed IS NULL, 1, 0). The team can monitor the flagged rows and ask the vendor to fix them.
+
+13. Why UNION ALL rather than UNION? The two vendor feeds have different columns (DATE_DISPATCH and SHIP_DATE), which I mapped into one schema. UNION ALL skips the expensive dedup sort, and I handle duplicates explicitly with DISTINCT and window logic.
+
+14. Explain the window function. MAX(CASE WHEN date IS NOT NULL THEN 1 ELSE 0 END) OVER (PARTITION BY year, member, measure, tracking_id) marks whether a group has any dated row. I keep the dated rows, and keep an undated row only when the group has no dated row at all. That removes duplicates without a self-join.
+
+15. Why a LEFT JOIN on five keys? LEFT JOIN keeps every targeted member, even when the vendor hasn't responded yet. That shows the gap between kits requested and kits shipped. Five keys (member, tracking ID, year, measure, vendor) prevent wrong matches and duplicated rows.
+
+16. Why use UPPER() in the filters? Source values can come in different cases, so comparing in uppercase protects against that.
+
+17. What would you optimize? Remove the redundant inner SELECT DISTINCT, filter early (already done for year and measure), and fix the swapped column comments on KIT_SENT_DATE_RAW and KIT_SENT_DATE_CLEANSED.
+
+C. Suppression logic
+18. How would you write the suppression in SQL?
+
+sql
+SELECT t.*
+FROM CAMPAIGN_TARGET t
+WHERE NOT EXISTS (SELECT 1 FROM SMS_OPT_OUT o
+                  WHERE o.MEMBER_PHONE = t.MEMBER_PHONE);
+NOT EXISTS handles NULLs safely. NOT IN returns no rows at all if the subquery contains a NULL.
+
+19. Should you match on phone or on member? Consent belongs to the phone number, so phone is the main key. Adding GMPI_ID/MBI catches cases where a member changed numbers. When in doubt, suppress more, not less.
+
+20. How do you validate a campaign file before launch? Reconcile counts (target minus suppressed equals final), confirm zero overlap with opt-outs, check for duplicate phones and members, validate phone formats, and get sign-off before sending.
+
+D. Governance
+21. How do you protect PHI? RBAC on roles, secure views in an access layer, never exposing raw tables, keeping grants unchanged during changes (COPY GRANTS), and working in DEV before PROD.
+
+22. How do you use AI tools like Cortex Code? To explore metadata, draft SQL and check approaches against the Snowflake docs. I review and test everything myself. For example, it helped confirm that COPY GRANTS is the right way to keep privileges during a rebuild.
+
+Tips for the interview
+Answer in STAR format (Situation, Task, Action, Result) and finish with a business result: compliance, time saved, members protected.
+Only claim what you actually did. If you did something in DEV, or Cortex Code suggested it, say so. Interviewers respect honesty more than overclaiming.
+Be ready to write the NOT EXISTS suppression query and the TRY_TO_DATE logic on a whiteboard. Those are the most likely live coding questions from this chat.
+
+
+
+
+Open
+
+
